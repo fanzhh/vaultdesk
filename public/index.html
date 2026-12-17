@@ -7,12 +7,16 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="VaultDesk">
-  <meta name="theme-color" content="#0f1419">
-  <link rel="apple-touch-icon" href="/icon-180.png">
-  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#f4f5f7">
+  <script>
+    if (location.pathname === '/vaultdesk') {
+      location.replace('/vaultdesk/' + location.search + location.hash);
+    }
+  </script>
+  <link rel="apple-touch-icon" href="./icon-180.png">
+  <link rel="manifest" href="./manifest.webmanifest">
   <title>VaultDesk</title>
-  <link rel="stylesheet" href="/styles.css">
-  <link rel="stylesheet" href="/theme-nexttoken.css">
+  <link rel="stylesheet" href="./styles.css?v=20261215-dailylist">
 </head>
 <body>
   <div class="app-shell">
@@ -24,11 +28,6 @@
           <div class="eyebrow">LOCAL KNOWLEDGE VAULT</div>
           <strong>VaultDesk</strong>
         </div>
-      </div>
-
-      <div class="vault-status">
-        <span class="status-dot"></span>
-        <span data-i18n="本机运行 · 可写入 vault">本机运行 · 可写入 vault</span>
       </div>
 
       <!-- Quick Action in Sidebar -->
@@ -56,10 +55,30 @@
           <span class="nav-title" data-i18n="事项清单">事项清单</span>
           <em class="nav-badge" id="sidebarTaskBadge" hidden>0</em>
         </button>
+        <button class="nav-item" data-nav="calendar" id="navCalendar">
+          <span class="nav-icon">🗓</span>
+          <span class="nav-title" data-i18n="工作日历">工作日历</span>
+          <em class="nav-badge" id="sidebarCalendarBadge" hidden>0</em>
+        </button>
+        <button class="nav-item" data-nav="projects" id="navProjects">
+          <span class="nav-icon">🗂</span>
+          <span class="nav-title" data-i18n="项目状态">项目状态</span>
+          <em class="nav-badge" id="sidebarProjectBadge" hidden>0</em>
+        </button>
+        <button class="nav-item" data-nav="courses" id="navCourses">
+          <span class="nav-icon">📚</span>
+          <span class="nav-title" data-i18n="学习进度">学习进度</span>
+          <em class="nav-badge" id="sidebarCourseBadge" hidden>0</em>
+        </button>
         <button class="nav-item" data-nav="feeds" id="navFeeds">
           <span class="nav-icon">📡</span>
           <span class="nav-title" data-i18n="资讯聚合">资讯聚合</span>
           <em class="nav-badge" id="sidebarFeedBadge" hidden>0</em>
+        </button>
+        <button class="nav-item" data-nav="bookmarks" id="navBookmarks">
+          <span class="nav-icon">🔖</span>
+          <span class="nav-title" data-i18n="X 书签">X 书签</span>
+          <em class="nav-badge" id="bmBadge" hidden>0</em>
         </button>
         <button class="nav-item" data-nav="all" id="navAll">
           <span class="nav-icon">▦</span>
@@ -150,6 +169,27 @@
           </div>
         </div>
 
+        <!-- ================= PANE: CALENDAR VIEW (🗓 工作日历) ================= -->
+        <div class="view-pane" id="paneCalendar">
+          <div class="tasks-container" id="calendarContainer">
+            <!-- Rendered by renderCalendarView() -->
+          </div>
+        </div>
+
+        <!-- ================= PANE: PROJECTS VIEW (🗂 项目状态) ================= -->
+        <div class="view-pane" id="paneProjects">
+          <div class="tasks-container" id="projectsContainer">
+            <!-- Rendered by renderProjectsView() -->
+          </div>
+        </div>
+
+        <!-- ================= PANE: COURSES VIEW (📚 学习进度) ================= -->
+        <div class="view-pane" id="paneCourses">
+          <div class="tasks-container" id="coursesContainer">
+            <!-- Rendered by renderCoursesView() -->
+          </div>
+        </div>
+
         <!-- ================= PANE 5: FEEDS VIEW (📡 资讯聚合) ================= -->
         <div class="view-pane" id="paneFeeds">
           <div class="feeds-workspace">
@@ -167,6 +207,25 @@
             <div class="feeds-body">
               <aside class="feeds-source-list" id="feedSourceList"></aside>
               <section class="feeds-article-list" id="feedArticleList"></section>
+            </div>
+          </div>
+        </div>
+
+        <!-- ================= PANE 7: BOOKMARKS VIEW (🔖 X 书签回顾) ================= -->
+        <div class="view-pane" id="paneBookmarks">
+          <div class="feeds-workspace">
+            <section class="feeds-pane-toolbar">
+              <div class="feeds-toolbar-left">
+                <button class="btn btn-secondary" id="btnBmSync" data-i18n="🔄 同步书签">🔄 同步书签</button>
+                <span class="bm-sync-progress" id="bmSyncProgress" hidden></span>
+              </div>
+              <div class="feeds-toolbar-right">
+                <input type="text" id="bmSearchInput" class="feed-add-input" placeholder="搜索总结、原文、笔记…" data-i18n-ph="搜索总结、原文、笔记…" autocomplete="off">
+              </div>
+            </section>
+            <div class="feeds-body">
+              <aside class="feeds-source-list" id="bmSide"></aside>
+              <section class="feeds-article-list" id="bmList"></section>
             </div>
           </div>
         </div>
@@ -341,6 +400,9 @@
   <!-- Sidebar drawer backdrop (mobile only) -->
   <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
 
-  <script src="/app.js"></script>
+  <!-- 构建戳：排查“改了样式看不到”用，一眼确认屏幕上是哪一版 -->
+  <div class="build-stamp" id="buildStamp" title="样式版本（用于排查浏览器缓存）">crisp-20261103</div>
+
+  <script src="./app.js?v=20261215-dailylist"></script>
 </body>
 </html>

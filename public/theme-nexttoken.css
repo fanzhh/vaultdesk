@@ -46,7 +46,7 @@ body, body.warm{ background:var(--bg); color:var(--ink); }
 .nav-badge{ background:var(--accent); color:#fffdf6; font-weight:800; }
 .new-note-btn, .search-box, .cal-date-input, .lang-select{ background:transparent; border:1px solid var(--ink); color:var(--ink); }
 .new-note-btn:hover{ background:var(--ink); color:#fffdf6; border-color:var(--ink); }
-.search-box kbd{ border:1px solid var(--line-sub); color:var(--muted); }
+.search-box kbd{ background:rgba(17,17,17,.06); border:1px solid var(--line-sub); color:var(--ink); font-weight:700; }
 .status-dot{ background:var(--accent); }
 .folder:hover, .folder.selected{ background:rgba(17,17,17,.05); color:var(--ink); }
 .folder.selected{ border-left:2px solid var(--accent); }
@@ -97,8 +97,38 @@ h1,h2,h3,.daily-paper-title,.reader-title-area h2,.chat-header-left h2,.tasks-ti
 .badge-success{ border-color:var(--success); color:var(--success); }
 .badge-warning, .task-due-badge.is-today{ border-color:var(--warning); color:var(--warning); }
 .task-due-badge.is-overdue{ border-color:var(--accent); color:var(--accent); }
-.task-tag.tag-work, .md-task-chip.active, .quick-tag-btn:hover{ border-color:var(--accent); color:var(--accent); }
+.task-tag.tag-work, .quick-tag-btn:hover{ border-color:var(--accent); color:var(--accent); }
+.md-task-chip.active{
+  border-color:var(--accent);
+  color:var(--accent);
+  background:transparent;
+}
 .task-due-badge, .task-done-badge{ background:transparent; border:1px solid var(--line-sub); color:var(--muted); }
+
+/* ---------- 候选池工具栏 / 原文链接 ---------- */
+.candidate-toolbar{
+  border:1px solid var(--ink); background:#fffdf6; border-radius:0; box-shadow:none;
+}
+.candidate-filter-tabs{
+  background:transparent; border:1px solid var(--line-sub); border-radius:0; padding:0;
+}
+.candidate-filter-btn{
+  border-radius:0; border:0; background:transparent; color:var(--ink); font-weight:700;
+}
+.candidate-filter-btn.active{
+  background:transparent; color:var(--accent); border-left:2px solid var(--accent); box-shadow:none;
+}
+.candidate-page-btn{
+  border:1px solid var(--ink); border-radius:0; background:#fffdf6; color:var(--ink); font-weight:700;
+}
+.candidate-page-btn:disabled{ opacity:.4; }
+.md-task-source-link{
+  color:var(--ink);
+  text-decoration:underline;
+  text-decoration-color:var(--accent);
+  text-underline-offset:.18em;
+  text-decoration-thickness:2px;
+}
 
 /* ---------- 列表行：1px 细线，不做圆角卡 ---------- */
 .task-card-row, .feed-source-item, .dir-picker-row, .builtin-provider-row, .chat-source-item{
@@ -170,6 +200,34 @@ input:focus, textarea:focus, select:focus{ outline:2px solid var(--accent); outl
 /* ---------- 显示字体（League Spartan Black, OFL） ---------- */
 @font-face{
   font-family:"League Spartan";
-  src:url("/league-spartan-black.ttf") format("truetype");
+  src:url("./league-spartan-black.ttf") format("truetype");
   font-weight:900; font-style:normal; font-display:swap;
 }
+
+/* ---------- 每日阅读（KOReader）：纸底 + 1px 实线，数字用显示字体 ---------- */
+.daily-reading-widget{
+  background:transparent; border:1px solid var(--ink); padding:0;
+}
+.daily-reading-summary{
+  color:var(--ink); letter-spacing:.02em; font-weight:800;
+  border-bottom:1px solid transparent;
+}
+.daily-reading-widget[open] .daily-reading-summary{ border-bottom-color:var(--ink); }
+.daily-reading-summary .summary-right{ color:var(--muted); font-family:var(--display); font-weight:900; }
+.daily-reading-summary .badge{ font-family:var(--display); font-weight:900; }
+.daily-reading-body{ border-top:1px solid var(--ink); }
+.daily-reading-book{ border-bottom:1px solid var(--line-sub); }
+.daily-reading-book-title{ color:var(--ink); font-weight:800; }
+.daily-reading-book-author,
+.daily-reading-empty{ color:var(--muted); }
+.daily-reading-book-meta{
+  font-family:var(--display); font-weight:900; color:var(--ink); letter-spacing:.01em;
+}
+.daily-reading-progress{ background:rgba(17,17,17,.14); height:6px; }
+.daily-reading-progress-fill{ background:var(--accent); }
+.daily-reading-recent{ border-top:1px solid var(--line-sub); }
+.daily-reading-chip{
+  background:transparent; border:1px solid var(--line-sub); color:var(--muted); font-weight:700;
+}
+.daily-reading-chip:hover{ border-color:var(--ink); color:var(--ink); }
+.daily-reading-chip.is-current{ background:var(--accent); border-color:var(--accent); color:#111111; }

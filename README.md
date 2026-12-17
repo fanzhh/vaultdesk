@@ -13,6 +13,7 @@ VaultDesk 是一个本地优先的 Markdown 知识库 Web 工作台，适合用�
 - 浏览 Markdown 笔记和每日笔记。
 - 在指定目录中新建、编辑 Markdown 笔记。
 - 管理一个可配置的 Markdown 待办文件。
+- 工作日历：以月视图 + 当日议程查看外部日程（只读）。数据由一个可选的本地同步命令导入，缓存在 `data/calendar-events.json`（已 gitignore）；仓库内不含任何个人日程或数据源地址。日程也会以「当日日程」「近期日程」的形式出现在每日日记与事项清单页。
 - 聚合 RSS 源（可在设置中自定义），记录已读状态，并把稍后读条目写入 vault；应用内「📥 稍后读」入口可回看、标记读完或移除。
 - 结合内置关键词检索与可选的语义向量检索，通过 LM Studio、Ollama、DeepSeek 或自定义 OpenAI 兼容服务对知识库进行问答。
 - 可选：接入 LLM Wiki 桌面应用的本地 API，作为知识问答的补充知识源——问答素材并入 Wiki 项目的检索命中（🌐 标记），来源在阅读器中只读打开，不会写入 vault。在设置「知识检索」中填入服务地址（默认 `http://127.0.0.1:19828`）即可启用，访问令牌保存于本机 `.env`。
@@ -23,7 +24,7 @@ VaultDesk 是一个本地优先的 Markdown 知识库 Web 工作台，适合用�
 
 ### 运行要求
 
-- Node.js 20 或更新版本。
+- Node.js 22.5 或更新版本（使用内置 `node:sqlite` 存储向量元数据）。
 - 一个本地 Markdown/Obsidian 兼容 vault。
 - 可选：知识问答已内置关键词检索，开箱即用。如想替换为自备脚本（如 `kb-search.py`，需 Python 3），通过 `KB_SEARCH_SCRIPT` 指定绝对路径即可，脚本缺失或出错时自动回退内置实现。
 - 可选：LM Studio、Ollama、`DEEPSEEK_API_KEY` 或任意 OpenAI 兼容的自定义模型服务，用于大模型问答。
@@ -68,6 +69,11 @@ http://localhost:4177
 | `VAULT_DAILY_PATH_PATTERN` | 可选，每日笔记路径模板。默认是 `Daily/{YYYY}-{MM}-{DD}.md`。 |
 | `VAULT_RSS_READ_LATER_PATH` | 可选，RSS 稍后读保存文件。默认是 `read-later.md`。 |
 | `VAULT_CHAT_SAVE_PATH_PATTERN` | 可选，问答保存路径模板。默认是 `answers/{YYYY}-{MM}-{DD}-answer-{slug}.md`。 |
+| `CALENDAR_SYNC_CMD` | 可选。日历同步命令（在服务器本地执行，向 stdout 输出 JSON）。留空则只读 `data/calendar-events.json` 缓存，不执行任何外部命令。 |
+| `CALENDAR_SOURCE_NAME` | 可选。日历页显示的数据源名称，默认留空（显示「本地缓存」）。 |
+| `CALENDAR_STALE_MINUTES` | 可选，默认 `30`。缓存超过该分钟数时，打开日历会在后台自动同步一次；设 `0` 表示不自动同步。 |
+| `CALENDAR_SYNC_TIMEOUT_MS` | 可选，默认 `120000`。同步命令的超时时间（毫秒）。 |
+| `CALENDAR_KEEP_PAST_DAYS` / `CALENDAR_KEEP_FUTURE_DAYS` | 可选，默认 `120` / `400`。缓存保留的过去/未来天数，超出范围的事件在同步时被丢弃。 |
 
 ### 模型服务
 
@@ -86,6 +92,7 @@ VaultDesk 不是多用户 Web 应用。它包含能写入本地 vault 的接口�
 - `POST /api/chat/save`
 - `POST /api/feed/save`
 - `POST /api/feeds/add`
+- `POST /api/calendar/sync`（执行你在 `.env` 里配置的 `CALENDAR_SYNC_CMD`，不接受请求体传入命令）
 
 除非你明确知道风险，否则请保持 `HOST=127.0.0.1`。如果需要在局域网中访问，建议只在可信网络使用，或者放在带认证的反向代理之后。
 
@@ -96,8 +103,9 @@ VaultDesk 不是多用户 Web 应用。它包含能写入本地 vault 的接口�
 - `data/feeds-cache.json`
 - `data/feeds.json`（自定义 RSS 源）
 - `data/llm-providers.json`（自定义模型服务）
-- `data/vector-meta.json` 与 `data/vector-data.bin`（向量索引）
-- `.env`
+- `data/vector-meta.sqlite` 与 `data/vector-data.bin`（向量索引；旧版 `data/vector-meta.json` 首次启动自动迁移）
+- `data/calendar-events.json`（外部日程缓存，含你的个人日程）
+- `.env`（含 `CALENDAR_SYNC_CMD` 等私有配置）
 - Python 缓存文件
 
 ### RSS 源
@@ -121,11 +129,39 @@ RSS 源支持两层配置，优先级从高到低：
 2. 选择嵌入服务（Ollama、LM Studio 或已保存的自定义服务）与已安装的 embedding 模型（如 `qwen3-embedding`、`bge-m3`、`nomic-embed-text`）；
 3. 点击「开始向量化」。任务在后台执行，可随时停止。
 
-索引完成后，「知识问答」会自动把语义检索结果与关键词检索合并；目录内 `.md/.txt` 文件的新增、修改、删除会被监控并自动增量向量化。更换模型或目录后需要重建索引。索引数据保存在应用 `data/` 目录，不会写入 vault。
+索引完成后，「知识问答」会自动把语义检索结果与关键词检索合并；目录内 `.md/.txt` 文件的新增、修改、删除会被监控并按单文件 SQLite 事务增量向量化（无文件变化时不触发落盘）。元数据与分块正文存储在 `data/vector-meta.sqlite`，向量按 float32 存储在 `data/vector-data.bin`；大型知识库（如数十万分块、`vector-data.bin > 2 GiB`）可在 `.env` 中配置 `QDRANT_URL`（如 `http://127.0.0.1:6333`）启用 Qdrant HNSW 检索与流式后台对账同步，使 Node 常驻内存保持在约 100 MB 量级。更换模型或目录后需要重建索引。索引数据保存在应用 `data/` 目录，不会写入 vault。
+
+### 工作日历（外部日程导入）
+
+日历视图是只读的：VaultDesk 不写回任何外部系统。它只做两件事——读取本地缓存、按需执行你配置的同步命令。
+
+1. 准备一个能输出 JSON 的命令（可以是脚本、`curl`、数据库客户端……），向 stdout 打印：
+
+```json
+{
+  "source": "你的数据源名称",
+  "events": [
+    { "id": "唯一 id", "title": "事项标题", "start": "2026-11-19T09:00:00+08:00", "end": "2026-11-19T10:00:00+08:00", "allDay": false, "type": "可选分类" }
+  ]
+}
+```
+
+   也可以直接输出事件数组（不需要 `source` 字段）。`start` / `end` 支持任意 ISO 8601 时间（带时区），只写 `YYYY-MM-DD` 时按全天事件处理。
+
+2. 在 `.env` 里指定这个命令：
+
+```bash
+CALENDAR_SYNC_CMD="/absolute/path/to/your-calendar-export.sh"
+CALENDAR_SOURCE_NAME="my-calendar"
+```
+
+3. 重启服务，侧栏「🗓 工作日历」即可看到日程；页面右上角的「🔄 同步」会立刻重新执行一次命令。
+
+设计上刻意把**代码**和**数据**分开：仓库里只有通用的导入逻辑，你的接口地址、账号、日程内容全部留在 `.env` 和你自己的脚本里，日程缓存在 `data/calendar-events.json`（已 gitignore）。这样即使 fork 或提交代码，也不会把个人日程带出去。未配置 `CALENDAR_SYNC_CMD` 时，日历只显示已有缓存，不会执行任何命令。
 
 ### 开发
 
-维护与阶段性工作记录见 [docs/worklog-2026-08-27.md](docs/worklog-2026-08-27.md)。
+维护与阶段性工作记录见 [docs/worklog-2026-08-27.md](docs/worklog-2026-08-27.md) 与 [docs/memory-optimization-2026-12-17.md](docs/memory-optimization-2026-12-17.md)。
 
 运行语法检查：
 
@@ -176,7 +212,7 @@ The app is designed for personal use on a trusted machine. By default, it only l
 
 ### Requirements
 
-- Node.js 20 or newer.
+- Node.js 22.5 or newer (uses built-in `node:sqlite` for vector index metadata).
 - A local Markdown/Obsidian-compatible vault.
 - Optional: chat ships with built-in keyword retrieval and works out of the box. To swap in your own script (e.g. `kb-search.py`, requires Python 3), point `KB_SEARCH_SCRIPT` at it; if the script is missing or fails, the built-in search takes over automatically.
 - Optional: LM Studio, Ollama, `DEEPSEEK_API_KEY`, or any OpenAI-compatible custom provider for chat.
@@ -249,7 +285,7 @@ Runtime data is intentionally ignored by Git:
 - `data/feeds-cache.json`
 - `data/feeds.json` (custom RSS feeds)
 - `data/llm-providers.json` (custom model providers)
-- `data/vector-meta.json` and `data/vector-data.bin` (vector index)
+- `data/vector-meta.sqlite` and `data/vector-data.bin` (vector index; legacy `data/vector-meta.json` is migrated automatically)
 - `.env`
 - Python cache files
 
@@ -274,11 +310,25 @@ In "Settings → 向量化语义搜索":
 2. Pick an embedding service (Ollama, LM Studio, or a saved custom provider) and an installed embedding model, e.g. `qwen3-embedding`, `bge-m3`, or `nomic-embed-text`;
 3. Click "开始向量化". Indexing runs in the background and can be stopped at any time.
 
-Once indexed, "知识问答" automatically merges semantic retrieval with keyword retrieval. New, modified, or deleted `.md/.txt` files inside the watched folder are re-indexed incrementally. Changing the model or folder requires rebuilding the index. Index data lives in the app's `data/` directory and is never written into the vault.
+Once indexed, "知识问答" automatically merges semantic retrieval with keyword retrieval. New, modified, or deleted `.md/.txt` files inside the watched folder are re-indexed incrementally via per-file SQLite transactions (no-op watch events skip disk writes). Chunk metadata lives in `data/vector-meta.sqlite` and float32 vectors in `data/vector-data.bin`; for large vaults (`vector-data.bin > 2 GiB`), set `QDRANT_URL` (e.g. `http://127.0.0.1:6333`) in `.env` to enable Qdrant HNSW search with streaming background reconciliation while keeping Node memory around ~100 MB. Changing the model or folder requires rebuilding the index. Index data lives in the app's `data/` directory and is never written into the vault.
+
+### Calendar (External Schedule Import)
+
+The calendar view is read-only — VaultDesk never writes back to an external system. It only reads a local cache and optionally runs a sync command you configure.
+
+Point `CALENDAR_SYNC_CMD` at any command that prints JSON to stdout:
+
+```json
+{ "source": "my-calendar", "events": [ { "id": "1", "title": "Standup", "start": "2026-11-19T09:00:00+08:00", "end": "2026-11-19T09:15:00+08:00" } ] }
+```
+
+A bare array of events also works. `start`/`end` accept any ISO 8601 timestamp with an offset; a date-only string (`YYYY-MM-DD`) becomes an all-day event. Then set `CALENDAR_SOURCE_NAME` (label shown in the UI) and restart. Events are cached in `data/calendar-events.json`, which is gitignored.
+
+Code and data are deliberately separated: the repository only ships the generic import logic, while your endpoint, credentials, and schedule stay in `.env` and your own script — nothing personal ends up in a fork or a commit. With no `CALENDAR_SYNC_CMD` configured, the view is a plain read-only cache.
 
 ### Development
 
-Maintenance notes and work logs live in [docs/worklog-2026-08-27.md](docs/worklog-2026-08-27.md).
+Maintenance notes and work logs live in [docs/worklog-2026-08-27.md](docs/worklog-2026-08-27.md) and [docs/memory-optimization-2026-12-17.md](docs/memory-optimization-2026-12-17.md).
 
 Run syntax checks:
 

@@ -2,8 +2,15 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { handleBookmarksApi, setVaultBridge } from './modules/bookmarks.js';
+import { handleCalendarApi, initCalendar } from './modules/calendar.js';
+import {
+  nativeAvailable, searchNative, searchNativeByPath, filterNative, neighboursNative, structuredIntent,
+  recordIdForPath, NATIVE_DB_DEFAULT,
+} from './modules/native-search.js';
 
 const APP = path.dirname(fileURLToPath(import.meta.url));
 const ENV_PATH = path.join(APP, '.env');
@@ -56,6 +63,7 @@ const CONFIG_KEYS = [
   'VAULT_CHAT_SAVE_PATH_PATTERN',
   'KB_SEARCH_SCRIPT',
   'QDRANT_URL',
+  'KOREADER_STATS_DB',
   'LMSTUDIO_BASE_URL',
   'DEFAULT_LLM_MODEL',
   'LLM_WIKI_BASE_URL',
@@ -73,6 +81,7 @@ const CONFIG_DEFAULTS = {
   VAULT_CHAT_SAVE_PATH_PATTERN: 'answers/{YYYY}-{MM}-{DD}-answer-{slug}.md',
   KB_SEARCH_SCRIPT: '',
   QDRANT_URL: '',
+  KOREADER_STATS_DB: '',
   LMSTUDIO_BASE_URL: 'http://127.0.0.1:1234/v1',
   DEFAULT_LLM_MODEL: '',
   LLM_WIKI_BASE_URL: '',
@@ -132,7 +141,7 @@ function currentSettings() {
     PORT: String(PORT)
   };
   // DEFAULT_LLM_MODEL 等每次请求都从 .env 现读，改完即生效，不需要重启
-  const liveKeys = ['DEFAULT_LLM_MODEL', 'VAULT_DAILY_TEMPLATE_FILE', 'LLM_WIKI_BASE_URL', 'LLM_WIKI_API_TOKEN', 'LLM_WIKI_PROJECT', 'QDRANT_URL'];
+  const liveKeys = ['DEFAULT_LLM_MODEL', 'VAULT_DAILY_TEMPLATE_FILE', 'LLM_WIKI_BASE_URL', 'LLM_WIKI_API_TOKEN', 'LLM_WIKI_PROJECT', 'QDRANT_URL', 'KOREADER_STATS_DB'];
   const requiresRestart = CONFIG_KEYS.filter((key) => !liveKeys.includes(key)).some(key => values[key] && values[key] !== effective[key]);
   // 访问令牌不回传前端，只给 hasWikiToken 状态（保存时留空 = 保持已存令牌）
   const hasWikiToken = !!String(values.LLM_WIKI_API_TOKEN || '').trim();
@@ -206,6 +215,11 @@ function validateSettings(values) {
     }
   }
   if (next.QDRANT_URL && !/^https?:\/\//i.test(next.QDRANT_URL)) errors.push('Qdrant 地址必须以 http(s):// 开头，留空则不启用。');
+  if (next.KOREADER_STATS_DB && !/^(off|disabled|false)$/i.test(next.KOREADER_STATS_DB)) {
+    const raw = next.KOREADER_STATS_DB;
+    const expanded = raw.startsWith('~') ? path.join(os.homedir(), raw.replace(/^~[\\/]?/, '')) : raw;
+    if (!path.isAbsolute(expanded)) errors.push('KOReader 统计数据库路径必须是绝对路径（或以 ~ 开头）；留空自动探测，填 off 禁用。');
+  }
   for (const key of ['VAULT_INBOX_PATH', 'VAULT_DAILY_PATH_PATTERN', 'VAULT_DAILY_TEMPLATE_FILE', 'VAULT_RSS_READ_LATER_PATH', 'VAULT_CHAT_SAVE_PATH_PATTERN']) {
     if (next[key]) {
       try { cleanRelPath(next[key], ''); }
@@ -245,6 +259,37 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
+// 中文自然问句通常没有空格。利用 Node 内置 ICU 分词提取信息词，避免把整句
+// “最近四天的项目进展情况如何”当成一个永远匹配不到的关键词。
+const SEARCH_STOP_WORDS = new Set([
+  '我', '你', '他', '她', '它', '的', '了', '吗', '呢', '啊', '及', '与', '和', '或', '中', '里',
+  '请', '请问', '帮我', '一下', '如何', '怎样', '怎么', '什么', '哪些', '是否', '能否', '目前',
+  '有关', '关于', '相关', '情况', '内容', '进行', '一个', '一条', '一下子'
+]);
+const zhWordSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('zh-CN', { granularity: 'word' })
+  : null;
+
+function searchTermsForQuery(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const raw = [];
+  if (zhWordSegmenter) {
+    for (const part of zhWordSegmenter.segment(q)) {
+      if (part.isWordLike) raw.push(part.segment);
+    }
+  } else {
+    raw.push(...q.split(/[\s，。！？、；：,.!?;:()（）【】\[\]“”'"<>《》]+/));
+  }
+  const terms = raw
+    .map((term) => term.replace(/^[-_]+|[-_]+$/g, ''))
+    .filter((term) => term && !SEARCH_STOP_WORDS.has(term))
+    .filter((term) => /[\u3400-\u9fff]/.test(term) ? term.length >= 2 : term.length >= 2);
+  // 短而明确的查询（如“知识图谱”）保留整句；长自然问句不把整句作为必要命中项。
+  if (q.length <= 16 && !terms.includes(q)) terms.unshift(q);
+  return [...new Set(terms)].slice(0, 16);
+}
+
 // 从匹配结果构建素材：读取命中行附近原文作为摘录
 function buildKeywordSources(rawMatches) {
   return rawMatches.map((m) => {
@@ -280,8 +325,8 @@ function builtinKeywordSearch(query, { limit = 5, path_prefix = '', tag = '' } =
   return new Promise((resolve) => {
     const q = String(query || '').trim().toLowerCase();
     if (!q) return resolve([]);
-    const terms = [...new Set(q.split(/\s+/).filter(Boolean))];
-    if (terms.length > 1) terms.push(q); // 多词查询时整句短语额外计分
+    const terms = searchTermsForQuery(q);
+    if (!terms.length) return resolve([]);
     const candidates = notes.filter((n) =>
       (!path_prefix || n.path === path_prefix || n.path.startsWith(path_prefix + '/'))
       && (!tag || n.tags.includes(tag)));
@@ -460,11 +505,13 @@ async function getAvailableLLMs() {
   return models;
 }
 
-// 从已发现模型中挑选默认对话模型：优先 LM Studio，其次常见本地模型名，最后任取一个。
+// 从已发现模型中挑选默认对话模型：尊重显式配置；自动模式优先适合本地 RAG 的 Gemma。
 function defaultModelPreference() {
   const saved = readDotEnvValues();
   return String(saved.DEFAULT_LLM_MODEL ?? process.env.DEFAULT_LLM_MODEL ?? '').trim();
 }
+
+const LOCAL_RAG_MODEL_PREFERENCE = ['gemma4:e2b', 'qwen3.5:9b', 'qwen2.5:7b', 'llama3.1:8b', 'qwen3:4b'];
 
 // LLM Wiki（本机 LLM Wiki 桌面应用的 HTTP API）配置：现读 .env，保存即生效。
 // baseUrl 非空即启用；问答时把 Wiki 项目的检索结果并入素材（scope=llm-wiki）。
@@ -491,10 +538,24 @@ function pickDefaultModel(allModels) {
   const preferred = defaultModelPreference();
   if (preferred && (allModels || []).some((m) => m.id === preferred)) return preferred;
   const models = (allModels || []).filter((m) => !String(m.provider || '').startsWith('custom:'));
-  return models.find((m) => m.provider === 'lmstudio')?.id
-    || ['qwen2.5:7b', 'qwen3.5:9b', 'qwen3:4b', 'llama3.1:8b'].map(p => models.find(m => m.id === p)).find(Boolean)?.id
+  return LOCAL_RAG_MODEL_PREFERENCE.map((id) => models.find((m) => m.id === id)).find(Boolean)?.id
+    || models.find((m) => m.provider === 'ollama')?.id
+    || models.find((m) => m.provider === 'lmstudio')?.id
     || models[0]?.id
     || '';
+}
+
+function modelProvider(model, allModels = []) {
+  return allModels.find((m) => m.id === model)?.provider
+    || (model.startsWith('deepseek') ? 'deepseek' : model.includes(':') ? 'ollama' : 'lmstudio');
+}
+
+function pickLocalFallbackModel(allModels, exclude = '') {
+  const local = (allModels || []).filter((m) => ['ollama', 'lmstudio'].includes(m.provider) && m.id !== exclude);
+  return LOCAL_RAG_MODEL_PREFERENCE.map((id) => local.find((m) => m.id === id)).find(Boolean)
+    || local.find((m) => m.provider === 'ollama')
+    || local[0]
+    || null;
 }
 
 // Unified LLM Chat Invoker
@@ -537,6 +598,27 @@ async function callLLM(opts) {
       throw new Error('模型响应超时（5 分钟）：模型服务可能正忙或无响应，请稍后重试');
     }
     throw err;
+  }
+}
+
+async function callLLMWithLocalFallback({ messages, model, provider, availableModels }) {
+  try {
+    return { answer: await callLLM({ messages, model, provider }), model, provider, fallbackFrom: '' };
+  } catch (primaryError) {
+    const fallback = pickLocalFallbackModel(availableModels, model);
+    if (!fallback) throw primaryError;
+    console.warn(`[Chat] 模型 ${model} 调用失败，回退到本地模型 ${fallback.id}:`, primaryError.message || primaryError);
+    try {
+      const fallbackProvider = modelProvider(fallback.id, availableModels);
+      return {
+        answer: await callLLM({ messages, model: fallback.id, provider: fallbackProvider }),
+        model: fallback.id,
+        provider: fallbackProvider,
+        fallbackFrom: model
+      };
+    } catch (fallbackError) {
+      throw new Error(`首选模型失败（${primaryError.message || primaryError}）；本地回退模型也失败（${fallbackError.message || fallbackError}）`);
+    }
   }
 }
 
@@ -647,7 +729,8 @@ async function callLLMRaw({ messages, model = '', provider = 'lmstudio' }) {
         messages,
         stream: false,
         think: false,
-        options: { num_ctx: 8192, temperature: 0.2 }
+        keep_alive: 0,
+        options: { num_ctx: 8192, num_predict: 512, temperature: 0 }
       }),
       signal: AbortSignal.timeout(LLM_CHAT_TIMEOUT)
     });
@@ -660,7 +743,10 @@ async function callLLMRaw({ messages, model = '', provider = 'lmstudio' }) {
         body: JSON.stringify({
           model,
           prompt: messages.map((m) => `${m.role}: ${m.content}`).join('\n\n'),
-          stream: false
+          stream: false,
+          think: false,
+          keep_alive: 0,
+          options: { num_ctx: 8192, num_predict: 512, temperature: 0 }
         }),
         signal: AbortSignal.timeout(LLM_CHAT_TIMEOUT)
       });
@@ -787,7 +873,7 @@ async function streamLLM({ messages, model = '', provider = 'lmstudio', onDelta,
   const res = await fetch('http://127.0.0.1:11434/api/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model, messages, stream: true, think: false, options: { num_ctx: 8192, temperature: 0.2 } }),
+    body: JSON.stringify({ model, messages, stream: true, think: false, keep_alive: 0, options: { num_ctx: 8192, num_predict: 512, temperature: 0 } }),
     signal
   }).catch(() => null);
   if (!res || !res.ok) {
@@ -798,6 +884,32 @@ async function streamLLM({ messages, model = '', provider = 'lmstudio', onDelta,
   let text = '';
   for await (const piece of ollamaDeltas(res)) { text += piece; onDelta(piece); }
   return text;
+}
+
+async function streamLLMWithLocalFallback({ messages, model, provider, availableModels, onDelta, signal }) {
+  let emitted = false;
+  const emit = (text) => { if (text) emitted = true; onDelta(text); };
+  try {
+    const answer = await streamLLM({ messages, model, provider, onDelta: emit, signal });
+    return { answer, model, provider, fallbackFrom: '' };
+  } catch (primaryError) {
+    if (emitted || signal?.aborted) throw primaryError;
+    const fallback = pickLocalFallbackModel(availableModels, model);
+    if (!fallback) throw primaryError;
+    const fallbackProvider = modelProvider(fallback.id, availableModels);
+    console.warn(`[Chat Stream] 模型 ${model} 调用失败，回退到本地模型 ${fallback.id}:`, primaryError.message || primaryError);
+    try {
+      const answer = await streamLLM({ messages, model: fallback.id, provider: fallbackProvider, onDelta: emit, signal });
+      return { answer, model: fallback.id, provider: fallbackProvider, fallbackFrom: model };
+    } catch (fallbackError) {
+      throw new Error(`首选模型失败（${primaryError.message || primaryError}）；本地回退模型也失败（${fallbackError.message || fallbackError}）`);
+    }
+  }
+}
+
+const WALK_SAMPLE_BUF = Buffer.allocUnsafe(8192);
+function detachString(s) {
+  return s ? Buffer.from(s, 'utf8').toString('utf8') : '';
 }
 
 function walk(dir, prefix = '') {
@@ -815,13 +927,18 @@ function walk(dir, prefix = '') {
       if (entry.name.toLowerCase().endsWith('.md')) {
         let title = entry.name.replace(/\.md$/i, '');
         let tags = [];
+        let fd;
         try {
-          const sample = fs.readFileSync(abs, 'utf8').slice(0, 8000);
+          fd = fs.openSync(abs, 'r');
+          const n = fs.readSync(fd, WALK_SAMPLE_BUF, 0, Math.min(stat.size, WALK_SAMPLE_BUF.length), 0);
+          const sample = WALK_SAMPLE_BUF.toString('utf8', 0, n);
           const heading = sample.match(/^#\s+(.+)$/m);
-          if (heading) title = heading[1].trim();
-          tags = [...sample.matchAll(/(?:^|\s)#([\w\u4e00-\u9fff/-]+)/g)].map(m => m[1]);
-        } catch {}
-        notes.push({ path: rel.split(path.sep).join('/'), title, folder: path.dirname(rel).split(path.sep).join('/'), bytes: stat.size, mtime: stat.mtimeMs, tags: [...new Set(tags)].slice(0, 12) });
+          if (heading) title = detachString(heading[1].trim());
+          tags = [...new Set([...sample.matchAll(/(?:^|\s)#([\w\u4e00-\u9fff/-]+)/g)].map(m => detachString(m[1])))].slice(0, 12);
+        } catch {} finally {
+          if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+        }
+        notes.push({ path: rel.split(path.sep).join('/'), title, folder: path.dirname(rel).split(path.sep).join('/'), bytes: stat.size, mtime: stat.mtimeMs, tags });
       }
     }
   }
@@ -883,6 +1000,336 @@ function updateNoteInMemory(relPath, extraStats = {}) {
 function readVaultMarkdown(rel) {
   const abs = safeNotePath(rel);
   return abs && fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
+}
+// 🗂 LifeOS：解析 active 项目的 PROJECT_STATE.md（容错：缺文件/坏格式返回 error 字段，不抛出）
+const PROJECTS_ACTIVE_REL = '01_AREAS/projects/active';
+function parseProjectState(content) {
+  const out = { compliance: '', updated: '', repo: '', goal: '', next: [], decisions: [], blockers: [], error: '' };
+  const fm = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (fm) {
+    out.compliance = (fm[1].match(/^compliance:\s*(.+)$/m) || [])[1]?.trim() || '';
+    out.updated = (fm[1].match(/^updated:\s*(.+)$/m) || [])[1]?.trim() || '';
+    // 可选：显式指向代码目录（支持 ~、相对路径、逗号分隔多个）
+    out.repo = (fm[1].match(/^repo:\s*(.+)$/m) || [])[1]?.trim() || '';
+  }
+  const section = (name) => {
+    // 注意：'m' 标志下 `$` 会匹配行尾，直接写 (?=^## |$) 会把多行小节截成第一行。
+    // 用 $(?![\s\S]) 把结束锚点收紧到真正的文末（或下一个 ## 标题）。
+    const m = content.match(new RegExp(`^## ${name}[^\\n]*\\n([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, 'm'));
+    return m ? m[1].trim() : '';
+  };
+  out.goal = section('当前目标');
+  out.next = section('下一步行动').split(/\r?\n/).map(l => l.replace(/^\s*-\s*(\[[ xX]\]\s*)?/, '').trim()).filter(Boolean);
+  out.decisions = section('关键决策[^\\n]*').split(/\r?\n/).map(l => l.replace(/^\s*-\s*/, '').trim()).filter(Boolean).slice(-5);
+  out.blockers = section('阻塞项').split(/\r?\n/).map(l => l.replace(/^\s*-\s*/, '').trim()).filter(l => l && l !== '无');
+  return out;
+}
+// 🔎 项目活动扫描：只读代码目录的文件/提交时间，用来对照手写的 PROJECT_STATE.md 是否过期。
+// 只读，不写入任何文件；结果缓存 5 分钟，避免每次刷新面板都全盘 find。
+const ACTIVITY_ROOTS = ['projects', 'tools'].map((d) => path.join(os.homedir(), d));
+const ACTIVITY_EXCLUDE = new Set([
+  'node_modules', '.git', '.svn', '.hg', '.venv', 'venv', 'env', 'dist', 'build', '.next', '.nuxt',
+  'coverage', '__pycache__', '.wrangler', '.cache', '.turbo', '.parcel-cache', 'target', 'out',
+  'vendor', 'Pods', '.gradle', '.idea', '.vscode', '.pytest_cache', '.mypy_cache', 'tmp', 'temp',
+  'cache', 'logs', 'log', '.alma-snapshots', '.DS_Store', 'backups', 'backup',
+]);
+// 只认源码/文档类文件，避免被运行中服务的 access.log、缓存 json 误判成「今天在开发」
+const ACTIVITY_SRC_EXT = new Set([
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.py', '.go', '.rs', '.swift',
+  '.c', '.h', '.cpp', '.hpp', '.m', '.mm', '.java', '.kt', '.rb', '.php', '.sh', '.html', '.css',
+  '.scss', '.less', '.md', '.mdx', '.sql', '.toml', '.yaml', '.yml', '.ipynb', '.tex',
+]);
+const ACTIVITY_TTL_MS = 5 * 60 * 1000;
+let activityCache = { at: 0, map: new Map() };
+function refreshActivityCache() {
+  if (Date.now() - activityCache.at < ACTIVITY_TTL_MS) return;
+  activityCache = { at: Date.now(), map: new Map() };
+}
+function ymdLocal(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function gitActivity(dir) {
+  try {
+    const out = execFileSync('git', ['-C', dir, 'log', '-1', '--format=%ct'], {
+      encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const ts = Number(out);
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    let dirty = 0;
+    try {
+      const st = execFileSync('git', ['-C', dir, 'status', '--porcelain', '--untracked-files=no'], {
+        encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      dirty = st.split('\n').filter(Boolean).length;
+    } catch {}
+    return { last: new Date(ts * 1000), source: 'git', dirty };
+  } catch {
+    return null;
+  }
+}
+// 非 git 目录：看源码文件最新 mtime（限深 3 层，跳过依赖与构建产物）
+function walkLatestMtime(dir, depthLeft) {
+  let latest = 0;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const e of entries) {
+    if (e.name.startsWith('.') || ACTIVITY_EXCLUDE.has(e.name)) continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (depthLeft > 0) latest = Math.max(latest, walkLatestMtime(p, depthLeft - 1));
+    } else if (e.isFile()) {
+      if (!ACTIVITY_SRC_EXT.has(path.extname(e.name).toLowerCase())) continue;
+      try { const st = fs.statSync(p); if (st.mtimeMs > latest) latest = st.mtimeMs; } catch {}
+    }
+  }
+  return latest;
+}
+function dirActivity(dir) {
+  if (activityCache.map.has(dir)) return activityCache.map.get(dir);
+  // 提交时间与文件改动取较大者：只写不提交的改动同样算活动
+  const git = gitActivity(dir);
+  const ms = walkLatestMtime(dir, 3);
+  let act = null;
+  if (git && git.last.getTime() >= ms) act = git;
+  else if (ms) act = { last: new Date(ms), source: 'mtime', dirty: git ? git.dirty : 0 };
+  else act = git;
+  activityCache.map.set(dir, act);
+  return act;
+}
+function expandHome(p) {
+  const s = String(p || '').trim();
+  return s.startsWith('~') ? path.join(os.homedir(), s.slice(1)) : s;
+}
+// 项目 → 代码目录：frontmatter 的 repo 优先，其次 ~/projects、~/tools 下同名目录
+function resolveRepoDir(item) {
+  if (item.repo) {
+    for (const part of String(item.repo).split(',').map((s) => expandHome(s)).filter(Boolean)) {
+      const candidates = path.isAbsolute(part)
+        ? [part]
+        : [path.join(os.homedir(), part), path.join(os.homedir(), 'projects', part), path.join(ROOT, part)];
+      for (const c of candidates) {
+        try { if (fs.statSync(c).isDirectory()) return c; } catch {}
+      }
+    }
+  }
+  for (const root of ACTIVITY_ROOTS) {
+    const p = path.join(root, item.name);
+    try { if (fs.statSync(p).isDirectory()) return p; } catch {}
+  }
+  return null;
+}
+function listProjectStates() {
+  refreshActivityCache();
+  const dir = path.join(ROOT, PROJECTS_ACTIVE_REL);
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('_')); } catch { return []; }
+  const today = new Date().toISOString().slice(0, 10);
+  const results = [];
+  for (const e of entries) {
+    const rel = `${PROJECTS_ACTIVE_REL}/${e.name}/PROJECT_STATE.md`;
+    const item = { name: e.name, path: rel };
+    const content = readVaultMarkdown(rel);
+    if (content === null) {
+      item.error = 'missing';
+    } else {
+      try {
+        Object.assign(item, parseProjectState(content));
+      } catch (err) {
+        item.error = `parse: ${err.message || err}`;
+      }
+    }
+    // 休眠判定：updated 超 14 天
+    const d = item.updated && /^\d{4}-\d{2}-\d{2}$/.test(item.updated) ? item.updated : null;
+    item.stale = d ? (Date.parse(today) - Date.parse(d)) / 86400000 > 14 : true;
+    item.daysSinceUpdate = d ? Math.round((Date.parse(today) - Date.parse(d)) / 86400000) : null;
+    // 机器侧活动：代码目录最后提交 / 最后改动
+    const repoDir = resolveRepoDir(item);
+    if (repoDir) {
+      const act = dirActivity(repoDir);
+      item.repoResolved = repoDir;
+      if (act) {
+        item.lastActivity = ymdLocal(act.last);
+        item.activitySource = act.source;
+        item.activityDirty = act.dirty || 0;
+        item.codeFresh = (Date.parse(today) - Date.parse(item.lastActivity)) / 86400000 <= 14;
+        // 正数＝代码比状态文件新（状态待补）
+        item.activityNewerDays = d ? Math.round((Date.parse(item.lastActivity) - Date.parse(d)) / 86400000) : null;
+        // 只有代码仍在动（codeFresh）却比状态文件新 7 天以上，才提示补写状态
+        item.statusNeedsUpdate = item.activityNewerDays != null && item.activityNewerDays > 7 && item.codeFresh;
+      }
+    }
+    results.push(item);
+  }
+  // 排序：真正休眠的（状态旧且代码也旧）沉底，其余按最近活动降序
+  const lastTs = (p) => Date.parse(p.lastActivity || p.updated || '') || 0;
+  results.sort((a, b) => {
+    const sa = a.stale && !a.codeFresh ? 1 : 0;
+    const sb = b.stale && !b.codeFresh ? 1 : 0;
+    return (sa - sb) || (lastTs(b) - lastTs(a));
+  });
+  return results;
+}
+// 📥 未登记项目：~/projects 下有近期活动的 git 仓库，但 vault 里没有对应状态文件。
+// 扫描在后台做（启动 3s 后 + 每 30 分钟），API 只读缓存，冷启动不阻塞面板。
+const UNREGISTERED_TTL_MS = 30 * 60 * 1000;
+const UNREGISTERED_DAYS = 30;
+const ACTIVITY_NOISE = new Set([
+  'logs', 'log', 'tmp', 'temp', '_tmp', 'bak', 'backup', 'backups', 'assets', 'dockers', 'models',
+  'dist', 'build', 'node_modules', 'vendor', 'archives', 'downloads', 'installers', 'reports',
+]);
+let unregisteredCache = { at: 0, items: [], running: false };
+// 已知的登记项：active 目录名 + frontmatter 里的 repo 路径
+function knownProjectKeys() {
+  const names = new Set();
+  const dirs = new Set();
+  let entries = [];
+  try { entries = fs.readdirSync(path.join(ROOT, PROJECTS_ACTIVE_REL), { withFileTypes: true }); } catch { return { names, dirs }; }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    names.add(e.name.toLowerCase());
+    const content = readVaultMarkdown(`${PROJECTS_ACTIVE_REL}/${e.name}/PROJECT_STATE.md`);
+    const repo = content && (content.match(/^repo:\s*(.+)$/m) || [])[1];
+    if (repo) for (const part of String(repo).split(',').map((s) => expandHome(s.trim())).filter(Boolean)) {
+      dirs.add(path.resolve(part));
+    }
+    const auto = path.join(os.homedir(), 'projects', e.name);
+    dirs.add(path.resolve(auto));
+  }
+  return { names, dirs };
+}
+function computeUnregistered() {
+  if (unregisteredCache.running) return;
+  unregisteredCache = { ...unregisteredCache, running: true };
+  const t0 = Date.now();
+  try {
+    const cutoff = Date.now() - UNREGISTERED_DAYS * 86400000;
+    const { names, dirs } = knownProjectKeys();
+    const root = path.join(os.homedir(), 'projects');
+    const items = [];
+    let entries = [];
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { entries = []; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || e.name.startsWith('_')) continue;
+      const lower = e.name.toLowerCase();
+      if (ACTIVITY_NOISE.has(lower) || names.has(lower)) continue;
+      const dir = path.join(root, e.name);
+      if (dirs.has(path.resolve(dir))) continue;
+      if (!fs.existsSync(path.join(dir, '.git'))) continue;
+      const act = dirActivity(dir);
+      if (!act || act.last.getTime() < cutoff) continue;
+      items.push({
+        name: e.name,
+        dir,
+        dirLabel: dir.replace(os.homedir(), '~'),
+        lastActivity: ymdLocal(act.last),
+        activitySource: act.source,
+      });
+    }
+    items.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+    unregisteredCache = { at: Date.now(), items: items.slice(0, 25), running: false, ms: Date.now() - t0 };
+  } catch (err) {
+    unregisteredCache = { at: Date.now(), items: unregisteredCache.items || [], running: false, error: String(err.message || err) };
+  }
+}
+// 生成 PROJECT_STATE.md 骨架（不覆盖已有文件；只允许落在 active 目录下）
+const SCAFFOLD_NAME_RE = /^[\w.\-\u4e00-\u9fa5]{1,64}$/u;
+function scaffoldProjectState(name, dir) {
+  name = String(name || '').trim();
+  if (!SCAFFOLD_NAME_RE.test(name) || name.startsWith('_')) throw new Error('项目名不合法');
+  const absDir = path.resolve(expandHome(dir));
+  const inside = ACTIVITY_ROOTS.some((root) => {
+    const rel = path.relative(path.resolve(root), absDir);
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  if (!inside) throw new Error('代码目录不在 ~/projects 或 ~/tools 下');
+  let st;
+  try { st = fs.statSync(absDir); } catch { throw new Error('代码目录不存在'); }
+  if (!st.isDirectory()) throw new Error('代码目录不存在');
+  const targetDir = path.join(ROOT, PROJECTS_ACTIVE_REL, name);
+  const target = path.join(targetDir, 'PROJECT_STATE.md');
+  if (!path.resolve(target).startsWith(path.resolve(ROOT, PROJECTS_ACTIVE_REL) + path.sep)) throw new Error('目标路径不合法');
+  if (fs.existsSync(target)) throw new Error('状态文件已存在，未覆盖');
+  const today = ymdLocal(new Date());
+  const repoLabel = absDir.replace(os.homedir(), '~');
+  const body = `---
+type: project-state
+compliance: 本地级
+updated: ${today}
+repo: ${repoLabel}
+---
+
+# ${name} 状态
+
+## 当前目标
+待补（从项目内最新文档提炼）
+
+## 下一步行动
+- 待补
+
+## 关键决策
+- ${today}：从代码目录 ${repoLabel} 自动登记，内容待补
+
+## 阻塞项
+无
+`;
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.writeFileSync(target, body, 'utf8');
+  return { name, repo: repoLabel, path: `${PROJECTS_ACTIVE_REL}/${name}/PROJECT_STATE.md` };
+}
+// 📚 课程进度：识别 frontmatter 带 type: course-progress 的 Markdown（放在 active/<项目>/ 下）
+// 结构约定：## 模块标题 下用 - [ ] / - [x] 逐条列知识点；## 总览 视为表格区，不参与计数
+function parseCourseProgress(content) {
+  const out = { title: '', updated: '', modules: [], total: 0, done: 0 };
+  const fm = String(content || '').match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (fm) out.updated = (fm[1].match(/^updated:\s*(.+)$/m) || [])[1]?.trim() || '';
+  const lines = String(content || '').split(/\r?\n/);
+  let cur = null;
+  lines.forEach((raw, idx) => {
+    const h = raw.match(/^##\s+(.+?)\s*$/);
+    if (h) {
+      const title = h[1].trim();
+      if (/^总览$/.test(title) || /^总览\s/.test(title)) { cur = null; return; }
+      cur = { title, items: [], total: 0, done: 0 };
+      out.modules.push(cur);
+      return;
+    }
+    if (!out.title && /^#\s+/.test(raw)) { out.title = raw.replace(/^#\s+/, '').trim(); return; }
+    const m = raw.match(/^(\s*[-*]\s+\[)([ xX\/\-])(\]\s+)(.*)$/);
+    if (!m || !cur) return;
+    const done = m[2].toLowerCase() === 'x';
+    const rawText = m[4].trim();
+    // 链接约定：行尾的 [标签](url) 视为该条的课程链接，不进入展示文字；行内其它链接只保留标签
+    const trailing = rawText.match(/\s*\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)\s*$/);
+    const link = trailing ? trailing[2] : '';
+    let text = trailing ? rawText.slice(0, trailing.index).trim() : rawText;
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1').trim();
+    cur.items.push({ line: idx, text, link, done });
+    cur.total += 1;
+    out.total += 1;
+    if (done) { cur.done += 1; out.done += 1; }
+  });
+  out.modules = out.modules.filter(m => m.items.length);
+  return out;
+}
+function listCourseProgress() {
+  const dir = path.join(ROOT, PROJECTS_ACTIVE_REL);
+  let entries = [];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('_')); } catch { return []; }
+  const results = [];
+  for (const e of entries) {
+    let files = [];
+    try { files = fs.readdirSync(path.join(dir, e.name), { withFileTypes: true }).filter(f => f.isFile() && f.name.endsWith('.md')); } catch { continue; }
+    for (const f of files) {
+      const rel = `${PROJECTS_ACTIVE_REL}/${e.name}/${f.name}`;
+      const content = readVaultMarkdown(rel);
+      const head = content ? ((content.match(/^---\r?\n([\s\S]*?)\r?\n---/) || [, ''])[1] || '') : '';
+      if (!/^\s*type:\s*course-progress\s*$/m.test(head)) continue;
+      results.push({ path: rel, project: e.name, ...parseCourseProgress(content) });
+    }
+  }
+  results.sort((a, b) => String(b.updated).localeCompare(String(a.updated)));
+  return results;
 }
 function readNote(rel) {
   const abs = safeNotePath(rel);
@@ -973,6 +1420,9 @@ function writeMarkdown(rel, content) {
   fs.writeFileSync(temp, String(content || ''), 'utf8');
   fs.renameSync(temp, abs);
 }
+setVaultBridge({ root: ROOT, writeMarkdown, updateNoteInMemory });
+// 日历模块：外部日程只缓存到 data/calendar-events.json（gitignore），代码本身不含任何个人数据
+initCalendar(DATA_DIR);
 function readBody(req) {
   return new Promise((resolve, reject) => { let body = ''; req.on('data', chunk => { body += chunk; if (body.length > 1000000) req.destroy(new Error('请求体过大（超过 1MB）')); }); req.on('end', () => { try { resolve(JSON.parse(body || '{}')); } catch { reject(new Error('Invalid JSON')); } }); req.on('error', reject); });
 }
@@ -1032,6 +1482,82 @@ function dailyFor(value) {
   return { path: rel, title: value, content, exists, generated: !exists, date: value };
 }
 
+function localDateString(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+function shiftLocalDate(value, days) {
+  const parts = dateParts(value);
+  if (!parts) return '';
+  const date = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  date.setDate(date.getDate() + days);
+  return localDateString(date);
+}
+
+function chineseNumber(value) {
+  if (/^\d+$/.test(value)) return Number(value);
+  const digits = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (value === '十') return 10;
+  if (value.includes('十')) {
+    const [left, right] = value.split('十');
+    return (left ? digits[left] : 1) * 10 + (right ? digits[right] : 0);
+  }
+  return digits[value] || 0;
+}
+
+function relativeDailyDates(question, today = localDateString()) {
+  const q = String(question || '');
+  let days = 0;
+  const recent = q.match(/(?:最近|近)([零一二两三四五六七八九十\d]{1,3})天/);
+  if (recent) days = Math.min(Math.max(chineseNumber(recent[1]), 1), 31);
+  else if (/(?:最近|近)(?:一周|一个星期)|本周|这周/.test(q)) days = 7;
+  else if (/今天|今日/.test(q)) days = 1;
+  else if (/昨天|昨日/.test(q)) return [shiftLocalDate(today, -1)];
+  else if (/前天/.test(q)) return [shiftLocalDate(today, -2)];
+  if (!days) return [];
+  return Array.from({ length: days }, (_, index) => shiftLocalDate(today, index - days + 1));
+}
+
+function structuredChatSources(question, today = localDateString()) {
+  const q = String(question || '');
+  const sources = [];
+  if (/(?:待办|任务|截止|到期|未完成|已完成事项)/.test(q)) {
+    const wantsDone = /已完成/.test(q) && !/未完成/.test(q);
+    const tasks = parseInboxTasks().filter((task) => wantsDone ? task.done : !task.done);
+    sources.push({
+      title: wantsDone ? '已完成任务（结构化读取）' : '未完成待办（结构化读取）',
+      path: INBOX_REL,
+      line: tasks[0]?.line != null ? tasks[0].line + 1 : 1,
+      score: 2000,
+      scope: 'structured',
+      tags: [],
+      excerpt: tasks.length
+        ? tasks.slice(0, 80).map((task) => task.raw).join('\n')
+        : wantsDone ? '当前未记录已完成任务。' : '当前没有未完成待办。'
+    });
+  }
+  const dates = relativeDailyDates(q, today);
+  for (const date of dates) {
+    const daily = dailyFor(date);
+    if (!daily?.exists) continue;
+    sources.push({
+      title: `${date} 每日笔记（按日期读取）`,
+      path: daily.path,
+      line: 1,
+      score: 2000,
+      scope: 'structured',
+      tags: [],
+      excerpt: daily.content.slice(0, 5000)
+    });
+  }
+  return sources;
+}
+
+// Wiki 是可选的专业语料，不应自动污染个人日记、健康、待办等问题。
+function shouldSearchLlmWiki(question) {
+  return /(?:GMP|药品|药典|法规|规章|规范|附录|条款|监管|检查|缺陷|处罚|许可|注册|生产质量|数据完整性|MAH|持有人)/i.test(String(question || ''));
+}
+
 // 复刻日记模板「今日笔记」Dataview 查询的语义：当天新建（birthtime）或文件名以日期开头的笔记，
 // 排除 Daily/Archive 目录与日记本身，按创建时间倒序。Obsidian 靠 Dataview 插件实时查询，网页端自己算。
 let dailyInsightsCache = { date: '', at: 0, data: null };
@@ -1066,6 +1592,170 @@ function dailyInsights(date) {
   const data = { date, notes: collected.slice(0, 50), total: collected.length };
   dailyInsightsCache = { date, at: Date.now(), data };
   return data;
+}
+
+// ===================== 📖 KOReader 每日阅读统计 =====================
+// 数据源：坚果云 ebook 目录下的 KOReader statistics.sqlite3。只读打开，绝不锁文件。
+let nodeSqlitePromise = null;
+const koreaderStatsCache = new Map(); // `${dbPath}|${date}` -> { mtimeMs, size, data }
+
+function koreaderDbDisabled(value) {
+  return ['off', 'disabled', 'false'].includes(String(value || '').trim().toLowerCase());
+}
+
+function expandHomePath(value) {
+  const text = String(value || '').trim();
+  if (text === '~') return os.homedir();
+  if (text.startsWith('~/') || text.startsWith('~\\')) return path.join(os.homedir(), text.slice(2));
+  return text;
+}
+
+// 现读 .env：设置为 off 即时关闭，改路径即时生效（liveKeys）
+function resolveKoreaderStatsDb() {
+  const raw = String(readDotEnvValues().KOREADER_STATS_DB ?? process.env.KOREADER_STATS_DB ?? '').trim();
+  if (koreaderDbDisabled(raw)) return { enabled: false, dbPath: '' };
+  if (raw) return { enabled: true, dbPath: expandHomePath(raw) };
+  const candidates = [
+    path.join(os.homedir(), 'Nutstore Files', 'ebook', 'statistics.sqlite3'),
+    path.join(os.homedir(), 'Nutstore Files', '我的坚果云', 'ebook', 'statistics.sqlite3')
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return { enabled: true, dbPath: candidate };
+    } catch { /* 不存在则继续探测 */ }
+  }
+  return { enabled: true, dbPath: '' };
+}
+
+function loadNodeSqlite() {
+  if (!nodeSqlitePromise) {
+    // 懒加载一次：旧版本 Node 没有 node:sqlite 时平滑降级
+    nodeSqlitePromise = import('node:sqlite')
+      .then((mod) => mod.default || mod)
+      .catch(() => null);
+  }
+  return nodeSqlitePromise;
+}
+
+function readingClock(sec) {
+  const d = new Date(Number(sec) * 1000);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+async function dailyReadingStats(date) {
+  const { enabled, dbPath } = resolveKoreaderStatsDb();
+  if (!enabled) return { enabled: false, available: false, reason: 'disabled', dbPath: '', date };
+  const sqlite = await loadNodeSqlite();
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') {
+    return { enabled: true, available: false, reason: 'sqlite_unavailable', dbPath, date };
+  }
+  let stat;
+  try { stat = fs.statSync(dbPath); } catch {
+    return { enabled: true, available: false, reason: 'db_not_found', dbPath, date };
+  }
+  const cacheKey = `${dbPath}|${date}`;
+  const cached = koreaderStatsCache.get(cacheKey);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.data;
+
+  const [year, month, day] = date.split('-').map(Number);
+  const startSec = new Date(year, month - 1, day, 0, 0, 0).getTime() / 1000;
+  const endSec = new Date(year, month - 1, day + 1, 0, 0, 0).getTime() / 1000;
+  let db;
+  try {
+    db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
+    const bookRows = db.prepare(`
+      SELECT b.id AS id, b.title AS title, b.authors AS authors,
+             SUM(p.duration) AS duration_sec,
+             COUNT(DISTINCT p.page) AS pages_read,
+             COALESCE(b.pages, 0) AS total_pages,
+             MAX(p.page) AS max_page,
+             MIN(p.start_time) AS first_time,
+             MAX(p.start_time + p.duration) AS last_time
+      FROM page_stat_data p
+      JOIN book b ON b.id = p.id_book
+      WHERE p.start_time >= ? AND p.start_time < ?
+      GROUP BY b.id
+      ORDER BY duration_sec DESC
+    `).all(startSec, endSec);
+    const books = bookRows.map((row) => {
+      const durationSec = Math.round(Number(row.duration_sec) || 0);
+      const pagesRead = Number(row.pages_read) || 0;
+      const totalPages = Number(row.total_pages) || 0;
+      const maxPage = Number(row.max_page) || 0;
+      return {
+        id: row.id,
+        title: String(row.title || '').trim() || '(未命名)',
+        authors: String(row.authors || '').trim(),
+        durationSec,
+        pagesRead,
+        totalPages,
+        maxPage,
+        progressPct: totalPages > 0 ? Math.min(100, Math.round((maxPage / totalPages) * 100)) : null,
+        firstTime: readingClock(row.first_time),
+        lastTime: readingClock(row.last_time)
+      };
+    });
+    const durationSec = books.reduce((sum, b) => sum + b.durationSec, 0);
+    const summary = {
+      durationSec,
+      pages: books.reduce((sum, b) => sum + b.pagesRead, 0),
+      booksCount: books.length,
+      firstTime: books.length ? readingClock(Math.min(...bookRows.map((r) => Number(r.first_time) || 0))) : null,
+      lastTime: books.length ? readingClock(Math.max(...bookRows.map((r) => Number(r.last_time) || 0))) : null,
+      streakDays: 0
+    };
+    // 连续阅读：以当日为终点往前数连续有记录的天数；当日无记录则为 0
+    if (books.length) {
+      const days = db.prepare(`
+        SELECT DISTINCT date(start_time, 'unixepoch', 'localtime') AS day
+        FROM page_stat_data
+        WHERE start_time < ?
+        ORDER BY day DESC
+        LIMIT 400
+      `).all(endSec).map((row) => String(row.day || ''));
+      let cursor = date;
+      for (const day of days) {
+        if (day !== cursor) break;
+        summary.streakDays += 1;
+        cursor = shiftLocalDate(cursor, -1);
+      }
+    }
+    const recentDays = db.prepare(`
+      SELECT day, SUM(duration_sec) AS duration_sec, SUM(pages_read) AS pages_read, COUNT(*) AS books_count
+      FROM (
+        SELECT date(start_time, 'unixepoch', 'localtime') AS day, id_book,
+               SUM(duration) AS duration_sec, COUNT(DISTINCT page) AS pages_read
+        FROM page_stat_data
+        WHERE start_time < ?
+        GROUP BY day, id_book
+      )
+      GROUP BY day
+      ORDER BY day DESC
+      LIMIT 7
+    `).all(endSec).map((row) => ({
+      date: String(row.day || ''),
+      durationSec: Math.round(Number(row.duration_sec) || 0),
+      pages: Number(row.pages_read) || 0,
+      booksCount: Number(row.books_count) || 0
+    }));
+    const data = {
+      enabled: true,
+      available: true,
+      dbPath,
+      updatedAt: Math.round(stat.mtimeMs),
+      date,
+      summary,
+      books,
+      recentDays
+    };
+    if (koreaderStatsCache.size > 60) koreaderStatsCache.clear();
+    koreaderStatsCache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, data });
+    return data;
+  } catch (error) {
+    return { enabled: true, available: false, reason: 'query_failed', error: error.message || String(error), dbPath, date };
+  } finally {
+    try { db?.close(); } catch { /* 忽略关闭异常 */ }
+  }
 }
 
 function folderTreePayload() {
@@ -1291,38 +1981,169 @@ function parseRssLater() {
 }
 
 // ===================== 🧠 向量化语义检索 =====================
-// 索引存储：data/vector-meta.json（元数据）+ data/vector-data.bin（float32 向量）
+// 索引存储：data/vector-meta.sqlite（SQLite 元数据与分块正文）+ data/vector-data.bin（float32 向量）
+// 兼容迁移：若存在旧版 data/vector-meta.json，首次加载自动流式/事务导入 SQLite 并归档旧文件。
 // 嵌入来源：Ollama /api/embed 或 LM Studio /v1/embeddings（OpenAI 兼容），零额外依赖。
+const VECTOR_DB_FILE = path.join(DATA_DIR, 'vector-meta.sqlite');
 const VECTOR_META_FILE = path.join(DATA_DIR, 'vector-meta.json');
 const VECTOR_DATA_FILE = path.join(DATA_DIR, 'vector-data.bin');
 const VECTOR_BATCH = 32;
 const VECTOR_EMBED_TIMEOUT = 120000;
-const VECTOR_CHECKPOINT_EVERY = 2000; // 每处理多少个文件落盘一次，中断/崩溃也不丢进度
+const VECTOR_CHECKPOINT_EVERY = 100; // 每处理多少个文件落盘一次，控制内存峰值且中断不丢进度
 
 const vectorStore = {
-  meta: null,       // { root, provider, model, dim, files: {rel: {mtime, size, chunks:[{o,l,text,line,heading}]}}, updatedAt }
-  vectors: null,    // Float32Array 缓存（行 = chunk 内第 o 个标量）
+  db: null,         // DatabaseSync 实例（按需打开，cache_size 限制 8 MiB）
+  meta: null,       // 轻量头信息 (<1 KB)：{ vaultRoot, roots, provider, model, dim, totalChunks, nextPid, updatedAt, fileCount, chunkCount }
+  vectors: null,    // 小索引 (<512 MiB 且未启用 Qdrant) 才缓存 Float32Array
+  norms: null,
   status: { phase: 'idle', filesTotal: 0, filesDone: 0, chunksDone: 0, currentFile: '', error: null, skipped: [] },
   activeJob: null,  // { runId, stop: false }
-  lastWatch: null,  // { rootAbs, watcher, pollTimer }
+  lastWatch: null,  // { roots, watches }
   pendingIncremental: false,
-  lastIncrementalAt: 0
+  lastIncrementalAt: 0,
+  lastError: ''
 };
+
+function getVectorDb() {
+  if (vectorStore.db) return vectorStore.db;
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const db = new DatabaseSync(VECTOR_DB_FILE);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA cache_size = -8000;
+    PRAGMA temp_store = MEMORY;
+    CREATE TABLE IF NOT EXISTS meta_kv (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS vector_files (
+      rel TEXT PRIMARY KEY,
+      mtime REAL NOT NULL,
+      size INTEGER NOT NULL,
+      chunk_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS vector_chunks (
+      pid INTEGER PRIMARY KEY,
+      rel TEXT NOT NULL,
+      o INTEGER NOT NULL,
+      l INTEGER NOT NULL,
+      line INTEGER NOT NULL,
+      heading TEXT NOT NULL,
+      text TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_vector_chunks_rel ON vector_chunks(rel);
+    CREATE INDEX IF NOT EXISTS idx_vector_chunks_rel_o ON vector_chunks(rel, o);
+  `);
+  vectorStore.db = db;
+  return db;
+}
+
+function closeVectorDb() {
+  if (!vectorStore.db) return;
+  try { vectorStore.db.close(); } catch {}
+  vectorStore.db = null;
+}
+
+function writeMetaKvHeader(db, header) {
+  const upsert = db.prepare('INSERT INTO meta_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const fields = {
+    vaultRoot: String(header.vaultRoot ?? ROOT),
+    roots: JSON.stringify(metaRoots(header)),
+    provider: String(header.provider || ''),
+    model: String(header.model || ''),
+    dim: String(Number(header.dim) || 0),
+    totalChunks: String(Number(header.totalChunks) || 0),
+    nextPid: String(Number(header.nextPid) || 0),
+    updatedAt: String(Number(header.updatedAt) || Date.now())
+  };
+  for (const [k, v] of Object.entries(fields)) upsert.run(k, v);
+}
+
+function migrateLegacyJsonMetaIfNeeded(db) {
+  if (!fs.existsSync(VECTOR_META_FILE)) return false;
+  const hasKv = db.prepare("SELECT 1 FROM meta_kv WHERE key = 'dim'").get();
+  if (hasKv) return false;
+  console.info('[Vector] 正在将旧版 vector-meta.json 迁移至 SQLite（一次性操作）…');
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(VECTOR_META_FILE, 'utf8')); } catch (e) {
+    console.warn('[Vector] 读取旧版 vector-meta.json 失败:', e.message || e);
+    return false;
+  }
+  if (!raw || typeof raw !== 'object' || raw.vaultRoot === undefined) return false;
+  let nextPid = typeof raw.nextPid === 'number' ? raw.nextPid : -1;
+  if (nextPid < 0) {
+    let maxP = -1;
+    for (const f of Object.values(raw.files || {})) {
+      for (const c of (f && f.chunks) || []) if (typeof c.p === 'number' && c.p > maxP) maxP = c.p;
+    }
+    nextPid = maxP + 1;
+  }
+  const insFile = db.prepare('INSERT OR REPLACE INTO vector_files (rel, mtime, size, chunk_count) VALUES (?, ?, ?, ?)');
+  const insChunk = db.prepare('INSERT OR REPLACE INTO vector_chunks (pid, rel, o, l, line, heading, text) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec('DELETE FROM vector_chunks; DELETE FROM vector_files; DELETE FROM meta_kv;');
+    for (const [rel, f] of Object.entries(raw.files || {})) {
+      const chunks = (f && Array.isArray(f.chunks)) ? f.chunks : [];
+      insFile.run(rel, Number(f.mtime) || 0, Number(f.size) || 0, chunks.length);
+      for (const c of chunks) {
+        const pid = typeof c.p === 'number' ? c.p : nextPid++;
+        insChunk.run(pid, rel, Number(c.o) || 0, Number(c.l || raw.dim) || 0, Number(c.line) || 1, String(c.heading || ''), String(c.text || ''));
+      }
+    }
+    writeMetaKvHeader(db, { ...raw, nextPid });
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    console.error('[Vector] SQLite 迁移失败:', e);
+    return false;
+  }
+  try { fs.renameSync(VECTOR_META_FILE, `${VECTOR_META_FILE}.migrated-${Date.now()}`); } catch {}
+  console.info('[Vector] vector-meta.json 已成功迁移至 vector-meta.sqlite');
+  return true;
+}
 
 function loadVectorMeta() {
   if (vectorStore.meta) return vectorStore.meta;
-  try { vectorStore.meta = JSON.parse(fs.readFileSync(VECTOR_META_FILE, 'utf8')); } catch { vectorStore.meta = null; }
-  // 索引只属于构建它时的那个 vault。缺少 vaultRoot 的是旧格式索引，无法证明属于当前 vault，一律作废，
-  // 避免换了 vault 后仍把旧 vault 的检索结果混进来。
-  if (vectorStore.meta && vectorStore.meta.vaultRoot !== undefined) {
-    if (path.resolve(vectorStore.meta.vaultRoot) !== path.resolve(ROOT)) {
-      console.info(`[Vector] 已有向量索引属于其他 vault（${vectorStore.meta.vaultRoot}），与当前 vault（${ROOT}）不符，已忽略。可在设置中重建索引。`);
-      vectorStore.meta = null;
-    }
-  } else if (vectorStore.meta) {
-    console.info('[Vector] 检测到旧格式的向量索引，与当前 vault 归属关系未知，已忽略。可在设置中重建索引。');
-    vectorStore.meta = null;
+  if (!fs.existsSync(VECTOR_DB_FILE) && !fs.existsSync(VECTOR_META_FILE)) return null;
+  let db;
+  try {
+    db = getVectorDb();
+    migrateLegacyJsonMetaIfNeeded(db);
+  } catch (e) {
+    console.warn('[Vector DB]', e.message || e);
+    return null;
   }
+  const rows = db.prepare('SELECT key, value FROM meta_kv').all();
+  if (!rows.length) return null;
+  const kv = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  if (kv.vaultRoot === undefined) {
+    console.info('[Vector] 检测到旧格式的向量索引，与当前 vault 归属关系未知，已忽略。可在设置中重建索引。');
+    return null;
+  }
+  if (path.resolve(kv.vaultRoot) !== path.resolve(ROOT)) {
+    console.info(`[Vector] 已有向量索引属于其他 vault（${kv.vaultRoot}），与当前 vault（${ROOT}）不符，已忽略。可在设置中重建索引。`);
+    return null;
+  }
+  let roots = [''];
+  try { roots = JSON.parse(kv.roots || '[""]'); } catch {}
+  const fileCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_files').get()?.n || 0);
+  const chunkCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_chunks').get()?.n || 0);
+  const dim = Number(kv.dim) || 0;
+  if (!dim && fileCount === 0 && chunkCount === 0) return null;
+  vectorStore.meta = {
+    vaultRoot: kv.vaultRoot,
+    roots,
+    provider: kv.provider || '',
+    model: kv.model || '',
+    dim,
+    totalChunks: Number(kv.totalChunks) || chunkCount,
+    nextPid: Number(kv.nextPid) || 0,
+    updatedAt: Number(kv.updatedAt) || 0,
+    fileCount,
+    chunkCount
+  };
   return vectorStore.meta;
 }
 
@@ -1352,36 +2173,40 @@ function normalizeIndexRoots(input) {
 }
 
 function saveVectorMeta(meta) {
-  vectorStore.meta = meta;
-  vectorStore.vectors = null; // 元数据变化后强制重载向量缓存
+  const db = getVectorDb();
+  writeMetaKvHeader(db, meta);
+  const fileCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_files').get()?.n || 0);
+  const chunkCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_chunks').get()?.n || 0);
+  vectorStore.meta = { ...meta, fileCount, chunkCount };
+  vectorStore.vectors = null;
   vectorStore.norms = null;
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${VECTOR_META_FILE}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(meta), 'utf8');
-  fs.renameSync(tmp, VECTOR_META_FILE);
-}
-
-function saveVectorData(buf) {
-  const tmp = `${VECTOR_DATA_FILE}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, buf, 'utf8');
-  fs.renameSync(tmp, VECTOR_DATA_FILE);
 }
 
 function ensureVectorCache() {
   const meta = loadVectorMeta();
   if (!meta || !meta.dim) { vectorStore.vectors = null; vectorStore.norms = null; return null; }
-  const count = vectorChunkCount(meta);
-  if (vectorStore.vectors && vectorStore.vectors.length === count * meta.dim) return vectorStore.vectors;
+  if (vectorStore.vectors && vectorStore.vectors.length === meta.totalChunks * meta.dim) return vectorStore.vectors;
   try {
+    const stat = fs.statSync(VECTOR_DATA_FILE);
+    // 仅在未配置 Qdrant 且向量文件 < 512 MiB 时才常驻 Node 内存；大索引一律走 Qdrant / 文件描述符按需读取
+    const maxInMemoryBytes = 512 * 1024 * 1024;
+    if (stat.size >= maxInMemoryBytes) {
+      throw new Error(`本地向量文件 ${(stat.size / 1073741824).toFixed(2)} GiB，已禁用全量常驻内存；请使用 Qdrant 检索`);
+    }
     const buf = fs.readFileSync(VECTOR_DATA_FILE);
     vectorStore.vectors = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.byteLength / 4));
-  } catch { vectorStore.vectors = null; }
+    vectorStore.lastError = '';
+  } catch (e) {
+    vectorStore.vectors = null;
+    vectorStore.norms = null;
+    vectorStore.lastError = e.message || String(e);
+    console.warn('[Vector Cache]', vectorStore.lastError);
+    return null;
+  }
   buildVectorNorms();
   return vectorStore.vectors;
 }
 
-// 每个 chunk 的范数只取决于向量数据本身，与查询无关——预计算一次后，
-// 检索时只需逐 chunk 算点积，全库扫描可省约 40% 耗时（52 万块实测 1.44s → 0.84s）
 function buildVectorNorms() {
   vectorStore.norms = null;
   const vectors = vectorStore.vectors;
@@ -1399,9 +2224,11 @@ function buildVectorNorms() {
 }
 
 function vectorChunkCount(meta) {
-  let n = 0;
-  for (const rel of Object.keys(meta.files || {})) n += meta.files[rel].chunks.length;
-  return n;
+  if (!meta) return 0;
+  if (typeof meta.chunkCount === 'number') return meta.chunkCount;
+  try {
+    return Number(getVectorDb().prepare('SELECT COUNT(*) AS n FROM vector_chunks').get()?.n || 0);
+  } catch { return 0; }
 }
 
 function chunkText(text) {
@@ -1543,8 +2370,12 @@ function vectorIndexFilesOf(roots) {
   return out;
 }
 
-// 断点落盘：把已嵌入的向量追加进数据文件并保存元数据（dataChunks 会被清空，偏移记录在 meta 中，不受影响）
-function persistVectorProgress(nextMeta, dataChunks) {
+// 断点落盘：把已嵌入的向量追加进数据文件，并在单个 SQLite 事务中仅更新变更文件的元数据（零全量序列化）
+function persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll = false } = {}) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (resetAll) {
+    fs.writeFileSync(VECTOR_DATA_FILE, Buffer.alloc(0));
+  }
   if (dataChunks.length) {
     let fd;
     try {
@@ -1553,16 +2384,51 @@ function persistVectorProgress(nextMeta, dataChunks) {
     } finally { if (fd !== undefined) fs.closeSync(fd); }
     dataChunks.length = 0;
   }
+  if (!resetAll && !fileOps.length) return;
   nextMeta.updatedAt = Date.now();
-  saveVectorMeta(nextMeta);
+  const db = getVectorDb();
+  const delChunks = db.prepare('DELETE FROM vector_chunks WHERE rel = ?');
+  const delFile = db.prepare('DELETE FROM vector_files WHERE rel = ?');
+  const upFile = db.prepare('INSERT OR REPLACE INTO vector_files (rel, mtime, size, chunk_count) VALUES (?, ?, ?, ?)');
+  const insChunk = db.prepare('INSERT OR REPLACE INTO vector_chunks (pid, rel, o, l, line, heading, text) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (resetAll) {
+      db.exec('DELETE FROM vector_chunks; DELETE FROM vector_files;');
+    }
+    for (const op of fileOps) {
+      delChunks.run(op.rel);
+      if (op.deleted) {
+        delFile.run(op.rel);
+      } else {
+        const chunks = op.chunks || [];
+        upFile.run(op.rel, op.mtime, op.size, chunks.length);
+        for (const c of chunks) {
+          insChunk.run(c.p, op.rel, c.o, c.l, c.line, c.heading, c.text);
+        }
+      }
+    }
+    writeMetaKvHeader(db, nextMeta);
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+  fileOps.length = 0;
+  const fileCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_files').get()?.n || 0);
+  const chunkCount = Number(db.prepare('SELECT COUNT(*) AS n FROM vector_chunks').get()?.n || 0);
+  vectorStore.meta = { ...nextMeta, fileCount, chunkCount };
+  vectorStore.vectors = null;
+  vectorStore.norms = null;
 }
 
 async function runIndexJob({ runId, roots, provider, model, mode }) {
-  // stop()：任务被替换、被清空，或 /api/vector/stop 置了 stop 标志时为真
   const stop = () => !vectorStore.activeJob || vectorStore.activeJob.runId !== runId || vectorStore.activeJob.stop === true;
   const statusEl = vectorStore.status;
   let nextMeta = null;
   const dataChunks = [];
+  const fileOps = [];
+  let pendingReset = false;
   try {
     statusEl.phase = 'scanning';
     statusEl.currentFile = '';
@@ -1572,49 +2438,63 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
     statusEl.skipped = [];
     const files = vectorIndexFilesOf(roots);
     const meta = loadVectorMeta();
-    // 已存在同目录 + 同模型的索引则继承：未变更的文件不重复嵌入——
-    // 全量重建因此可以「断点续传」（中断后重新点开始即从上次进度继续），增量更新只处理变化文件
+    const db = getVectorDb();
     const inherited = !!(meta && sameRoots(metaRoots(meta), roots) && meta.provider === provider && meta.model === model);
-    nextMeta = inherited
-      ? { ...meta, files: { ...(meta.files || {}) } }
-      : { roots, provider, model, dim: 0, files: {}, totalChunks: 0, updatedAt: Date.now(), vaultRoot: ROOT };
-    normalizeChunkPids(nextMeta);
+    if (inherited) {
+      const maxPidRow = db.prepare('SELECT COALESCE(MAX(pid), -1) AS m FROM vector_chunks').get();
+      const safeNextPid = Math.max(Number(meta.nextPid) || 0, Number(maxPidRow?.m ?? -1) + 1);
+      nextMeta = { ...meta, nextPid: safeNextPid };
+    } else {
+      nextMeta = { roots, provider, model, dim: 0, totalChunks: 0, nextPid: 0, updatedAt: Date.now(), vaultRoot: ROOT };
+      pendingReset = true;
+    }
 
     const changed = [];
     let unchanged = 0;
     if (mode === 'incremental' || inherited) {
+      const curMap = new Map();
+      for (const row of db.prepare('SELECT rel, mtime, size FROM vector_files').all()) {
+        curMap.set(row.rel, row);
+      }
       for (const f of files) {
-        const cur = nextMeta.files[f.rel];
+        const cur = curMap.get(f.rel);
         if (!cur || cur.mtime !== f.mtime || cur.size !== f.size) changed.push(f);
         else unchanged += 1;
       }
       const fileSet = new Set(files.map((f) => f.rel));
-      for (const rel of Object.keys(nextMeta.files)) {
+      for (const rel of curMap.keys()) {
         if (!fileSet.has(rel)) changed.push({ rel, abs: path.join(ROOT, rel), mtime: 0, size: 0, deleted: true });
       }
     } else {
       changed.push(...files);
     }
     statusEl.filesTotal = changed.length;
-    if (unchanged) console.info(`[Vector] ${unchanged} 个文件无变化，跳过重复嵌入`);
+    if (unchanged && changed.length > 0) console.info(`[Vector] ${unchanged} 个文件无变化，增量处理 ${changed.length} 个变更文件`);
+    // 无任何文件变化时直接返回，绝不触发磁盘重写或全量序列化
+    if (inherited && changed.length === 0) {
+      statusEl.phase = 'done';
+      statusEl.currentFile = '';
+      return { ok: true, files: files.length, chunks: vectorChunkCount(nextMeta), changed: 0 };
+    }
 
+    const getOldPids = db.prepare('SELECT pid FROM vector_chunks WHERE rel = ?');
     let orphanSlots = 0;
     let sinceCheckpoint = 0;
-    const qdrantDeleteIds = []; // 被 re-embed/删除文件的旧点位，从 Qdrant 同步移除
+    const qdrantDeleteIds = [];
     for (const f of changed) {
       if (stop()) {
-        persistVectorProgress(nextMeta, dataChunks);
+        persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset && (fileOps.length > 0 || dataChunks.length > 0) });
         statusEl.phase = 'stopped';
         return { ok: false, stopped: true };
       }
       statusEl.currentFile = f.rel;
       if (f.deleted) {
-        const old = nextMeta.files[f.rel];
-        if (old) {
-          orphanSlots += old.chunks.length;
-          for (const c of old.chunks) if (c.p !== undefined) qdrantDeleteIds.push(c.p);
-          delete nextMeta.files[f.rel];
+        if (!pendingReset) {
+          const oldRows = getOldPids.all(f.rel);
+          orphanSlots += oldRows.length;
+          for (const r of oldRows) qdrantDeleteIds.push(r.pid);
         }
+        fileOps.push({ rel: f.rel, deleted: true });
         statusEl.filesDone += 1;
         continue;
       }
@@ -1622,16 +2502,24 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
       let text;
       try { text = fs.readFileSync(f.abs, 'utf8'); } catch { statusEl.filesDone += 1; continue; }
       const chunks = chunkText(text);
-      if (!chunks.length) { nextMeta.files[f.rel] = { mtime: f.mtime, size: f.size, chunks: [] }; statusEl.filesDone += 1; continue; }
+      if (!chunks.length) {
+        if (!pendingReset) {
+          const oldRows = getOldPids.all(f.rel);
+          orphanSlots += oldRows.length;
+          for (const r of oldRows) qdrantDeleteIds.push(r.pid);
+        }
+        fileOps.push({ rel: f.rel, mtime: f.mtime, size: f.size, chunks: [] });
+        statusEl.filesDone += 1;
+        continue;
+      }
       let vectors;
       try { vectors = await embedTexts(provider, model, chunks.map((c) => c.text)); }
       catch (err) {
         if (stop()) {
-          persistVectorProgress(nextMeta, dataChunks);
+          persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset && (fileOps.length > 0 || dataChunks.length > 0) });
           statusEl.phase = 'stopped';
           return { ok: false, stopped: true };
         }
-        // 单个文件失败（超大文件、嵌入服务偶发超时等）记录后跳过，不让它毁掉整个索引任务
         if (statusEl.skipped.length < 100) statusEl.skipped.push({ rel: f.rel, error: String(err.message || err) });
         console.warn(`[Vector] 嵌入失败，跳过 ${f.rel}: ${err.message}`);
         statusEl.filesDone += 1;
@@ -1639,15 +2527,17 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
       }
       if (!nextMeta.dim) nextMeta.dim = vectors[0]?.length || 0;
       else if (vectors[0]?.length !== nextMeta.dim) {
-        persistVectorProgress(nextMeta, dataChunks);
+        persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset && (fileOps.length > 0 || dataChunks.length > 0) });
         statusEl.phase = 'error';
         statusEl.error = `向量维度(${vectors[0].length})与索引维度(${nextMeta.dim})不一致，请更换模型或清空索引后重建`;
         return { ok: false, error: statusEl.error };
       }
-      const old = nextMeta.files[f.rel];
-      if (old && old.chunks.length) {
-        orphanSlots += old.chunks.length;
-        for (const c of old.chunks) if (c.p !== undefined) qdrantDeleteIds.push(c.p);
+      if (!pendingReset) {
+        const oldRows = getOldPids.all(f.rel);
+        if (oldRows.length) {
+          orphanSlots += oldRows.length;
+          for (const r of oldRows) qdrantDeleteIds.push(r.pid);
+        }
       }
       const record = [];
       for (let c = 0; c < chunks.length; c++) {
@@ -1658,9 +2548,8 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
         nextMeta.totalChunks += 1;
         statusEl.chunksDone += 1;
       }
-      nextMeta.files[f.rel] = { mtime: f.mtime, size: f.size, chunks: record };
+      fileOps.push({ rel: f.rel, mtime: f.mtime, size: f.size, chunks: record });
       statusEl.filesDone += 1;
-      // Qdrant 已配置时边索引边推送新点位（熔断保护下失败即弃，由后台对账补齐）
       if (qdrantUrl()) {
         for (let c = 0; c < chunks.length; c++) {
           qdrantUpsertQueue.push({ id: record[c].p, vector: vectors[c], payload: { rel: f.rel, o: record[c].o, root: f.rel.split('/')[0] } });
@@ -1670,12 +2559,14 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
       sinceCheckpoint += 1;
       if (sinceCheckpoint >= VECTOR_CHECKPOINT_EVERY) {
         sinceCheckpoint = 0;
-        persistVectorProgress(nextMeta, dataChunks);
+        persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset });
+        pendingReset = false;
       }
     }
 
     statusEl.phase = 'saving';
-    persistVectorProgress(nextMeta, dataChunks);
+    persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset });
+    pendingReset = false;
     await qdrantFlushUpserts();
     if (qdrantDeleteIds.length) qdrantDeletePoints(qdrantDeleteIds).catch((e) => console.warn('[Qdrant] 点位删除失败（后台同步会自动补齐）:', e.message || e));
     if (orphanSlots > 0 && orphanSlots > (statusEl.filesTotal || 1) * 200) {
@@ -1683,10 +2574,9 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
     }
     statusEl.phase = 'done';
     statusEl.currentFile = '';
-    return { ok: true, files: files.length, chunks: vectorChunkCount(nextMeta), changed: changed.length };
+    return { ok: true, files: files.length, chunks: vectorChunkCount(vectorStore.meta || nextMeta), changed: changed.length };
   } catch (err) {
-    // 意外错误也尽量保住已嵌入的内容
-    try { if (nextMeta) persistVectorProgress(nextMeta, dataChunks); } catch { /* 保存失败则维持原索引 */ }
+    try { if (nextMeta && (fileOps.length || dataChunks.length)) persistVectorProgress(nextMeta, fileOps, dataChunks, { resetAll: pendingReset }); } catch {}
     statusEl.phase = 'error';
     statusEl.error = err.message || String(err);
     return { ok: false, error: statusEl.error };
@@ -1695,22 +2585,53 @@ async function runIndexJob({ runId, roots, provider, model, mode }) {
   }
 }
 
+// 流式压缩 vector-data.bin：按文件描述符逐块搬移有效向量，支持 >2 GiB 大索引，内存占用 < 2 MiB
 function compactVectorData(meta) {
+  if (!meta || !meta.dim || !fs.existsSync(VECTOR_DATA_FILE)) return;
+  const db = getVectorDb();
+  const tmpData = `${VECTOR_DATA_FILE}.compact-${process.pid}`;
+  const rowBytes = meta.dim * 4;
+  const buf = Buffer.allocUnsafe(rowBytes);
+  let inFd, outFd;
   try {
-    const vectors = ensureVectorCache();
-    if (!vectors) return;
-    const out = Buffer.alloc(Math.max(1, vectorChunkCount(meta)) * meta.dim * 4);
-    let offset = 0;
-    for (const rel of Object.keys(meta.files || {})) {
-      for (const chunk of (meta.files[rel] && meta.files[rel].chunks) || []) {
-        for (let d = 0; d < meta.dim; d++) out.writeFloatLE(vectors[chunk.o + d] || 0, offset + d * 4);
-        chunk.o = Math.floor(offset / 4);
-        offset += meta.dim * 4;
+    inFd = fs.openSync(VECTOR_DATA_FILE, 'r');
+    outFd = fs.openSync(tmpData, 'w');
+    const updOffset = db.prepare('UPDATE vector_chunks SET o = ? WHERE pid = ?');
+    let lastPid = -1;
+    let newSlot = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      while (true) {
+        const rows = db.prepare('SELECT pid, o FROM vector_chunks WHERE pid > ? ORDER BY pid ASC LIMIT 1000').all(lastPid);
+        if (!rows.length) break;
+        for (const r of rows) {
+          lastPid = r.pid;
+          const bytesRead = fs.readSync(inFd, buf, 0, rowBytes, r.o * 4);
+          if (bytesRead < rowBytes) buf.fill(0, bytesRead);
+          fs.writeSync(outFd, buf, 0, rowBytes);
+          const nextO = newSlot * meta.dim;
+          if (nextO !== r.o) updOffset.run(nextO, r.pid);
+          newSlot += 1;
+        }
       }
+      meta.totalChunks = newSlot;
+      writeMetaKvHeader(db, meta);
+      db.exec('COMMIT');
+    } catch (e) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw e;
     }
-    saveVectorData(out.subarray(0, offset));
+    fs.closeSync(outFd); outFd = undefined;
+    fs.closeSync(inFd); inFd = undefined;
+    fs.renameSync(tmpData, VECTOR_DATA_FILE);
     saveVectorMeta(meta);
-  } catch (e) { console.error('[Vector Compaction Error]', e); }
+  } catch (e) {
+    try { if (fs.existsSync(tmpData)) fs.unlinkSync(tmpData); } catch {}
+    console.error('[Vector Compaction Error]', e);
+  } finally {
+    if (outFd !== undefined) try { fs.closeSync(outFd); } catch {}
+    if (inFd !== undefined) try { fs.closeSync(inFd); } catch {}
+  }
 }
 
 // ============ 🧭 Qdrant 可选加速后端（.env QDRANT_URL，留空 = 不启用） ============
@@ -1787,28 +2708,6 @@ function qdrantDeletePoints(ids) {
   }, 30000);
 }
 
-// 点位 id（uint64）分配：写入 meta.chunk.p，跨增量重建保持稳定
-function normalizeChunkPids(meta) {
-  if (meta.nextPid !== undefined) return meta;
-  let max = -1;
-  for (const f of Object.values(meta.files || {})) {
-    for (const c of f.chunks) if (c.p > max) max = c.p;
-  }
-  meta.nextPid = max + 1;
-  return meta;
-}
-
-function assignChunkPids(meta) {
-  normalizeChunkPids(meta);
-  let changed = false;
-  for (const f of Object.values(meta.files || {})) {
-    for (const c of f.chunks) {
-      if (c.p === undefined) { c.p = meta.nextPid++; changed = true; }
-    }
-  }
-  if (changed) saveVectorMeta(meta);
-}
-
 // 索引任务边嵌入边推送（每文件一次，最多 256 点/请求）；Qdrant 不可用时熔断并丢弃队列，
 // 交给基于点位数对账的后台同步补齐——绝不因 Qdrant 故障拖慢或破坏本地索引
 async function qdrantFlushUpserts() {
@@ -1829,18 +2728,16 @@ async function qdrantFlushUpserts() {
   }
 }
 
-// 后台对账同步：把本地全部向量补推到 Qdrant（按点位 id 幂等覆盖），
-// 远端多出的残留点位（本地已删除）通过重建集合清除。首次全量 52 万块约需几分钟。
+// 后台对账同步：按文件描述符流式把本地向量补推到 Qdrant（支持 >2 GiB 大索引，内存占用 < 5 MiB）
 async function qdrantSyncJob() {
   if (!qdrantUrl() || qdrantSync.running || vectorStore.activeJob) return;
-  const meta = normalizeChunkPids(loadVectorMeta() || {});
-  const vectors = ensureVectorCache();
-  if (!meta || !meta.dim || !vectors) return;
+  const meta = loadVectorMeta();
+  if (!meta || !meta.dim || !fs.existsSync(VECTOR_DATA_FILE)) return;
   qdrantSync.running = true;
   qdrantSync.error = null;
   qdrantSync.done = 0;
+  let fd;
   try {
-    assignChunkPids(meta);
     const total = vectorChunkCount(meta);
     qdrantSync.total = total;
     await qdrantEnsureCollection(meta.dim);
@@ -1851,29 +2748,40 @@ async function qdrantSyncJob() {
       remote = 0;
     }
     if (remote < total) {
-      const batch = [];
-      for (const rel of Object.keys(meta.files || {})) {
-        for (const c of meta.files[rel].chunks) {
-          if (c.p === undefined) continue;
+      const db = getVectorDb();
+      fd = fs.openSync(VECTOR_DATA_FILE, 'r');
+      const rowBytes = meta.dim * 4;
+      const buf = Buffer.allocUnsafe(rowBytes);
+      let lastPid = -1;
+      while (true) {
+        if (vectorStore.activeJob) break;
+        const rows = db.prepare('SELECT pid, rel, o FROM vector_chunks WHERE pid > ? ORDER BY pid ASC LIMIT 256').all(lastPid);
+        if (!rows.length) break;
+        const batch = [];
+        for (const r of rows) {
+          lastPid = r.pid;
+          const bytesRead = fs.readSync(fd, buf, 0, rowBytes, r.o * 4);
+          if (bytesRead < rowBytes) continue;
+          const vec = new Array(meta.dim);
+          for (let d = 0; d < meta.dim; d++) vec[d] = buf.readFloatLE(d * 4);
           batch.push({
-            id: c.p,
-            vector: Array.from(vectors.subarray(c.o, c.o + meta.dim)),
-            payload: { rel, o: c.o, root: rel.split('/')[0] }
+            id: r.pid,
+            vector: vec,
+            payload: { rel: r.rel, o: r.o, root: r.rel.split('/')[0] }
           });
-          if (batch.length >= 256) {
-            await qdrantUpsertPoints(batch);
-            qdrantSync.done += batch.length;
-            batch.length = 0;
-          }
+        }
+        if (batch.length) {
+          await qdrantUpsertPoints(batch);
+          qdrantSync.done += batch.length;
         }
       }
-      if (batch.length) { await qdrantUpsertPoints(batch); qdrantSync.done += batch.length; }
+      console.info(`[Qdrant] 同步完成：${qdrantSync.done}/${total} 个点位 @ ${qdrantUrl()}`);
     }
-    console.info(`[Qdrant] 同步完成：${total} 个点位 @ ${qdrantUrl()}`);
   } catch (e) {
     qdrantSync.error = e.message || String(e);
     console.warn('[Qdrant Sync]', qdrantSync.error);
   } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
     qdrantSync.running = false;
   }
 }
@@ -1890,8 +2798,7 @@ async function qdrantStatusPayload() {
   }
 }
 
-// Qdrant 上的语义检索：顶层目录前缀（问答「检索范围」的取值形态）转为 root 字段过滤，
-// 更深的前缀 Qdrant 不支持 starts_with，改为超量取回后本地过滤
+// Qdrant 上的语义检索：按主键 pid 或 (rel, o) 索引从 SQLite 精准取回命中块正文（零常驻内存）
 async function searchSemanticQdrant(qv, meta, { prefix = '', limit = 5 }) {
   const deepPrefix = prefix && prefix.includes('/');
   const filter = prefix && !deepPrefix
@@ -1902,15 +2809,18 @@ async function searchSemanticQdrant(qv, meta, { prefix = '', limit = 5 }) {
     method: 'POST',
     body: JSON.stringify({ vector: Array.from(qv), limit: want, with_payload: true, filter })
   }, 5000);
+  const db = getVectorDb();
+  const byPid = db.prepare('SELECT rel, line, heading, text FROM vector_chunks WHERE pid = ?');
+  const byRelO = db.prepare('SELECT rel, line, heading, text FROM vector_chunks WHERE rel = ? AND o = ?');
   const out = [];
   for (const p of d.result || []) {
-    const rel = p.payload && p.payload.rel;
-    const file = rel ? meta.files[rel] : null;
-    if (!file) continue;
-    if (prefix && !rel.startsWith(prefix)) continue;
-    const chunk = file.chunks.find((c) => c.o === (p.payload && p.payload.o));
+    let chunk = typeof p.id === 'number' ? byPid.get(p.id) : null;
+    if (!chunk && p.payload && p.payload.rel !== undefined && p.payload.o !== undefined) {
+      chunk = byRelO.get(p.payload.rel, p.payload.o);
+    }
     if (!chunk) continue;
-    out.push({ rel, line: chunk.line, text: chunk.text, heading: chunk.heading, score: p.score });
+    if (prefix && !chunk.rel.startsWith(prefix)) continue;
+    out.push({ rel: chunk.rel, line: chunk.line, text: chunk.text, heading: chunk.heading, score: p.score });
     if (out.length >= limit) break;
   }
   return out;
@@ -2169,49 +3079,61 @@ function vectorStatusPayload() {
     status,
     watching,
     config: meta ? { roots: metaRoots(meta), provider: meta.provider, model: meta.model, dim: meta.dim } : null,
-    files: meta ? Object.keys(meta.files || {}).length : 0,
+    files: meta ? (meta.fileCount ?? 0) : 0,
     chunks: meta ? vectorChunkCount(meta) : 0,
-    updatedAt: meta ? meta.updatedAt : 0
+    updatedAt: meta ? meta.updatedAt : 0,
+    searchError: vectorStore.lastError || ''
   };
 }
 
 async function searchSemantic(query, { prefix = '', limit = 5 } = {}) {
   const meta = loadVectorMeta();
   if (!meta || !query) return [];
+  vectorStore.lastError = '';
   let qv;
   try { qv = (await embedTexts(meta.provider, meta.model, [String(query)]))[0]; }
-  catch { return []; }
-  // Qdrant 优先：命中即返回，完全不必把 2GB 本地向量缓存载入内存（低内存机器尤为关键）；
-  // 失败或尚未就绪则回退本地全量扫描
+  catch (e) {
+    vectorStore.lastError = `查询向量生成失败：${e.message || e}`;
+    throw new Error(vectorStore.lastError);
+  }
   if (qdrantUrl() && !qdrantSync.running) {
     try {
       const hits = await searchSemanticQdrant(qv, meta, { prefix, limit });
       if (hits.length > 0 || (await qdrantCount()) === vectorChunkCount(meta)) return hits;
-      console.warn('[Qdrant] 命中为空且点位数与本地不一致，回退本地扫描（可能仍在同步中）');
-    } catch (e) { console.warn('[Qdrant Search]', e.message || e, '— 回退本地扫描'); }
+      vectorStore.lastError = 'Qdrant 点位尚未同步完成';
+      console.warn('[Qdrant]', vectorStore.lastError);
+    } catch (e) {
+      vectorStore.lastError = `Qdrant 不可用：${e.message || e}`;
+      console.warn('[Qdrant Search]', e.message || e, '— 尝试本地扫描');
+    }
   }
   const vectors = ensureVectorCache();
-  if (!vectors) return [];
+  if (!vectors) {
+    const detail = vectorStore.lastError || (qdrantUrl() ? 'Qdrant 不可用且本地向量无法加载' : '本地向量无法加载');
+    throw new Error(`语义检索不可用：${detail}`);
+  }
   const dim = meta.dim;
   let qn = 0;
   for (let d = 0; d < qv.length; d++) qn += qv[d] * qv[d];
   qn = Math.sqrt(qn);
   const norms = vectorStore.norms;
+  const db = getVectorDb();
+  const rows = prefix
+    ? db.prepare('SELECT rel, o, line, heading, text FROM vector_chunks WHERE rel LIKE ?').all(`${prefix.replace(/[%_\\]/g, '\\$&')}%`)
+    : db.prepare('SELECT rel, o, line, heading, text FROM vector_chunks').all();
   const results = [];
-  for (const rel of Object.keys(meta.files || {})) {
-    if (prefix && !rel.startsWith(prefix)) continue;
-    for (const chunk of (meta.files[rel] && meta.files[rel].chunks) || []) {
-      const base = chunk.o;
-      let sim;
-      if (norms && base % dim === 0 && base / dim < norms.length) {
-        let dot = 0;
-        for (let d = 0; d < dim; d++) dot += qv[d] * vectors[base + d];
-        sim = qn === 0 || norms[base / dim] === 0 ? 0 : dot / (qn * norms[base / dim]);
-      } else {
-        sim = cosineSimilarity(qv, vectors.subarray(base, base + dim));
-      }
-      if (sim > 0) results.push({ rel, line: chunk.line, text: chunk.text, heading: chunk.heading, score: sim });
+  for (const chunk of rows) {
+    if (prefix && !chunk.rel.startsWith(prefix)) continue;
+    const base = chunk.o;
+    let sim;
+    if (norms && base % dim === 0 && base / dim < norms.length) {
+      let dot = 0;
+      for (let d = 0; d < dim; d++) dot += qv[d] * vectors[base + d];
+      sim = qn === 0 || norms[base / dim] === 0 ? 0 : dot / (qn * norms[base / dim]);
+    } else {
+      sim = cosineSimilarity(qv, vectors.subarray(base, base + dim));
     }
+    if (sim > 0) results.push({ rel: chunk.rel, line: chunk.line, text: chunk.text, heading: chunk.heading, score: sim });
   }
   results.sort((a, b) => b.score - a.score);
   return results.slice(0, limit);
@@ -2383,8 +3305,66 @@ async function route(req, res) {
     if (!dateParts(date)) return json(res, { error: 'Invalid date' }, 400);
     return json(res, dailyInsights(date));
   }
+  if (url.pathname === '/api/daily/reading' && req.method === 'GET') {
+    const date = url.searchParams.get('date');
+    if (!dateParts(date)) return json(res, { error: 'Invalid date' }, 400);
+    return json(res, await dailyReadingStats(date));
+  }
   if (url.pathname === '/api/tasks' && req.method === 'GET') {
     return json(res, { tasks: parseInboxTasks(), source: INBOX_REL });
+  }
+  // 🗂 LifeOS 项目状态面板：扫描 01_AREAS/projects/active/*/PROJECT_STATE.md
+  if (url.pathname === '/api/projects' && req.method === 'GET') {
+    return json(res, {
+      projects: listProjectStates(),
+      unregistered: unregisteredCache.items || [],
+      unregisteredScannedAt: unregisteredCache.at || 0,
+      unregisteredScanning: !!unregisteredCache.running,
+    });
+  }
+  // 从代码目录登记一个项目：生成 PROJECT_STATE.md 骨架（不覆盖已有文件）
+  if (url.pathname === '/api/projects/scaffold' && req.method === 'POST') {
+    readBody(req).then((payload) => {
+      try {
+        const created = scaffoldProjectState(payload.name, payload.dir);
+        setTimeout(computeUnregistered, 200);  // 登记成功后重算未登记列表
+        return json(res, { ok: true, ...created });
+      } catch (err) {
+        return json(res, { ok: false, error: err.message || String(err) }, 400);
+      }
+    }).catch((error) => json(res, { ok: false, error: error.message || '登记失败' }, 400));
+    return;
+  }
+  // 📚 学习进度：列出所有 type: course-progress 的课程文件（逐条勾选状态）
+  if (url.pathname === '/api/course-progress' && req.method === 'GET') {
+    return json(res, { courses: listCourseProgress() });
+  }
+  if (url.pathname === '/api/course-progress/toggle' && req.method === 'POST') {
+    readBody(req).then(payload => {
+      const rel = String(payload.path || '');
+      const line = Number(payload.line);
+      const content = readVaultMarkdown(rel);
+      if (content === null) return json(res, { error: '课程文件不存在' }, 404);
+      const lines = content.split(/\r?\n/);
+      if (!Number.isInteger(line) || line < 0 || line >= lines.length) return json(res, { error: '无效行号' }, 400);
+      const m = lines[line].match(/^(\s*[-*]\s+\[)([ xX\/\-])(\]\s+)(.*)$/);
+      if (!m) return json(res, { error: '该行不是可勾选的课程条目' }, 400);
+      lines[line] = `${m[1]}${payload.done ? 'x' : ' '}${m[3]}${m[4]}`;
+      let next = lines.join('\n');
+      // 顺带刷新 frontmatter 的 updated（只动 frontmatter，正文里的同名文本不碰）
+      const fm = next.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+      if (fm) {
+        const today = new Date().toISOString().slice(0, 10);
+        const body = /^updated:/m.test(fm[2])
+          ? fm[2].replace(/^updated:[^\r\n]*/m, `updated: ${today}`)
+          : `${fm[2]}\nupdated: ${today}`;
+        next = fm[1] + body + fm[3] + next.slice(fm[0].length);
+      }
+      writeMarkdown(rel, next);
+      updateNoteInMemory(rel);
+      return json(res, { ok: true, path: rel, course: { path: rel, project: String(rel).split('/')[3] || '', ...parseCourseProgress(next) } });
+    }).catch(e => json(res, { error: e.message || '写入失败' }, 500));
+    return;
   }
   if (url.pathname === '/api/task' && req.method === 'POST') {
     readBody(req).then(async payload => {
@@ -2516,19 +3496,25 @@ async function route(req, res) {
       const history = (Array.isArray(payload.history) ? payload.history.slice(-8) : [])
         // 过滤空消息（如旧版本空回答残留），避免污染发给模型的上下文
         .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && String(m.content || '').trim());
+      const availableModels = await getAvailableLLMs();
       let model = String(payload.model || '').trim();
-      if (!model) model = pickDefaultModel(await getAvailableLLMs());
+      if (!model) model = pickDefaultModel(availableModels);
       if (!model) return json(res, { error: '未检测到可用的大模型服务。请安装并启动 LM Studio 或 Ollama，或在 .env 中配置 DEEPSEEK_API_KEY。' }, 400);
-      let provider = payload.provider;
-      if (!provider) {
-        if (model.startsWith('deepseek')) provider = 'deepseek';
-        else if (model.includes(':')) provider = 'ollama';
-        else provider = 'lmstudio';
-      }
+      let provider = payload.provider || modelProvider(model, availableModels);
 
       const chatT0 = Date.now();
-      // 1. RAG Search over vault（关键词 + 向量语义，若索引存在且检索范围在其覆盖内）
-      let sources = await searchVaultRAG(question, { limit, path_prefix, tag });
+      const nowDate = new Date();
+      const todayStr = localDateString(nowDate);
+      const weekdayStr = '日一二三四五六'[nowDate.getDay()];
+      const retrievalWarnings = [];
+      // 1. 结构化来源优先：待办与相对日期问题直接读取权威文件；其余再走混合检索。
+      let sources = structuredChatSources(question, todayStr);
+      const keywordSources = await searchVaultRAG(question, { limit, path_prefix, tag });
+      const seenInitial = new Set(sources.map((s) => `${s.path}:${s.line}`));
+      for (const source of keywordSources) {
+        const key = `${source.path}:${source.line}`;
+        if (!seenInitial.has(key)) { seenInitial.add(key); sources.push(source); }
+      }
       const vecMeta = loadVectorMeta();
       const covered = !vecMeta || !path_prefix || metaRoots(vecMeta).some((r) => !r || path_prefix === r || path_prefix.startsWith(r + '/') || r.startsWith(path_prefix));
       if (vecMeta && covered) {
@@ -2548,11 +3534,70 @@ async function route(req, res) {
               excerpt: hit.text
             });
           }
-        } catch (e) { console.error('[Semantic Search Error]', e); }
+        } catch (e) {
+          const warning = e.message || String(e);
+          retrievalWarnings.push(warning);
+          console.error('[Semantic Search Error]', e);
+        }
       }
-      // LLM Wiki（可选）：把 Wiki 项目的检索命中并入素材（path 前缀 llm-wiki:，在阅读器中只读打开）
+      // Native SQLite 通道：结构化过滤与关系查询是向量检索表达不了的。
+      // 只读连接（0.01s），失败静默回落，不阻塞其余通道。
+      // 显式把 NATIVE_DB_PATH 设为空串表示「关闭」——`||` 会把空串当成未配置，
+      // 导致关不掉，所以这里用 `in` 判断键是否存在。
+      const nativeSetting = Object.hasOwn(process.env, 'NATIVE_DB_PATH')
+        ? process.env.NATIVE_DB_PATH
+        : NATIVE_DB_DEFAULT;
+      const nativeDb = String(nativeSetting || '').trim();
+      if (nativeDb && fs.existsSync(nativeDb)) {
+        try {
+          const intent = structuredIntent(question);
+          const nativeHits = [];
+          if (intent.facetKey) {
+            nativeHits.push(...filterNative(nativeDb, {
+              facetKey: intent.facetKey,
+              facetValue: intent.facetValue,
+              facetGte: intent.facetGte,
+              facetLte: intent.facetLte,
+              pathPrefix: path_prefix,
+              limit,
+            }));
+          }
+          // 关系查询：先用路径/全文定位候选记录，再取它们的语义邻居。
+          // 顺序很关键——邻居函数需要 record id，而来源对象里只有路径。
+          if (intent.wantsRelations) {
+            const seed = [
+              ...searchNativeByPath(nativeDb, question, { limit, pathPrefix: path_prefix }),
+              ...searchNative(nativeDb, question, { limit, pathPrefix: path_prefix }),
+            ];
+            const ids = [...new Set(seed.map((s) => recordIdForPath(nativeDb, s.path)).filter(Boolean))];
+            if (ids.length) {
+              nativeHits.push(...neighboursNative(nativeDb, ids, { limit }));
+            }
+            nativeHits.push(...seed);
+          }
+          // 关键词通道已覆盖普通字面命中；Native 只在该通道无结果时补位，
+          // 避免同一批文档被两条通道重复计入上下文。
+          if (nativeHits.length < limit && !intent.facetKey && !intent.wantsRelations) {
+            const byPath = searchNativeByPath(nativeDb, question, { limit, pathPrefix: path_prefix });
+            nativeHits.push(...byPath);
+            if (nativeHits.length < limit) {
+              nativeHits.push(...searchNative(nativeDb, question, { limit, pathPrefix: path_prefix }));
+            }
+          }
+          const seenNative = new Set(sources.map((s) => `${s.path}:${s.line}`));
+          for (const hit of nativeHits) {
+            const key = `${hit.path}:${hit.line}`;
+            if (seenNative.has(key)) continue;
+            seenNative.add(key);
+            sources.push(hit);
+          }
+        } catch (e) {
+          console.warn('[Native Search]', e.message || e);
+        }
+      }
+      // LLM Wiki 只在专业法规/药品问题中启用，避免个人日记与健康问题被当前 Wiki 项目污染。
       const wikiCfg = llmWikiConfig();
-      if (wikiCfg.enabled) {
+      if (wikiCfg.enabled && shouldSearchLlmWiki(question)) {
         try {
           const wr = await fetch(`${wikiCfg.baseUrl}/api/v1/projects/${encodeURIComponent(wikiCfg.project)}/search`, {
             method: 'POST',
@@ -2577,16 +3622,17 @@ async function route(req, res) {
           }
         } catch (e) { console.warn('[LLM Wiki Search]', e.message || e); }
       }
-      // 三路来源的分数量纲不可比（关键词：原始分 / 语义：相似度×1000 / Wiki：API 自己的分），
-      // 直接混排会让 Wiki 与关键词命中被系统性挤出上下文——改为分桶配额：各来源按分排序后轮流取
+      // 分数量纲不可比。结构化权威来源必须保留，其余来源按分桶轮流取，避免某一路独占上下文。
+      const structured = sources.filter((s) => s.scope === 'structured').slice(0, limit);
       const buckets = new Map();
       for (const s of sources) {
+        if (s.scope === 'structured') continue;
         const key = s.scope || 'vault';
         if (!buckets.has(key)) buckets.set(key, []);
         buckets.get(key).push(s);
       }
       for (const list of buckets.values()) list.sort((a, b) => (b.score || 0) - (a.score || 0));
-      const picked = [];
+      const picked = [...structured];
       while (picked.length < limit) {
         let added = false;
         for (const list of buckets.values()) {
@@ -2598,11 +3644,6 @@ async function route(req, res) {
       }
       sources = picked;
       const searchMs = Date.now() - chatT0;
-
-      // LLM 自身不知道当前日期，「今天/最近一周」这类相对时间需要一个锚点才能推算
-      const nowDate = new Date();
-      const todayStr = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, '0')}-${String(nowDate.getDate()).padStart(2, '0')}`;
-      const weekdayStr = '日一二三四五六'[nowDate.getDay()];
 
       // 2. Build Context Prompt
       const contextText = sources.length
@@ -2638,19 +3679,22 @@ ${contextText}
           Connection: 'keep-alive'
         });
         const sseSend = (event, data) => { try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { /* 连接已断 */ } };
-        sseSend('meta', { sources, model, provider });
+        const warningList = [...new Set(retrievalWarnings)].slice(0, 3);
+        sseSend('meta', { sources, model, provider, retrievalWarnings: warningList });
         const abortCtrl = new AbortController();
         res.on('close', () => { if (!res.writableEnded) abortCtrl.abort(); });
         try {
           const llmStart = Date.now();
-          const answer = await streamLLM({
-            messages, model, provider,
+          const result = await streamLLMWithLocalFallback({
+            messages, model, provider, availableModels,
             signal: abortCtrl.signal,
             onDelta: (text) => sseSend('delta', { text })
           });
+          model = result.model;
+          provider = result.provider;
           sseSend('done', {
-            answer: stripThinkText(answer), model, provider,
-            timings: { searchMs, llmMs: Date.now() - chatT0 - searchMs, totalMs: Date.now() - chatT0 }
+            answer: stripThinkText(result.answer), model, provider, fallbackFrom: result.fallbackFrom,
+            timings: { searchMs, llmMs: Date.now() - llmStart, totalMs: Date.now() - chatT0 }
           });
         } catch (err) {
           console.error('[Chat Stream Error]', err);
@@ -2661,9 +3705,19 @@ ${contextText}
       }
 
       try {
-        const answer = await callLLM({ messages, model, provider });
+        const result = await callLLMWithLocalFallback({ messages, model, provider, availableModels });
         const llmMs = Date.now() - chatT0 - searchMs;
-        return json(res, { ok: true, answer, sources, question, model, provider, timings: { searchMs, llmMs, totalMs: Date.now() - chatT0 } });
+        return json(res, {
+          ok: true,
+          answer: result.answer,
+          sources,
+          retrievalWarnings: [...new Set(retrievalWarnings)].slice(0, 3),
+          question,
+          model: result.model,
+          provider: result.provider,
+          fallbackFrom: result.fallbackFrom,
+          timings: { searchMs, llmMs, totalMs: Date.now() - chatT0 }
+        });
       } catch (err) {
         console.error('[Chat LLM Error]', err);
         return json(res, { error: `LLM 调用失败: ${err.message}`, sources, ok: false }, 500);
@@ -2877,7 +3931,12 @@ ${contextText}
   }
   if (url.pathname === '/api/vector/clear' && req.method === 'POST') {
     if (vectorStore.activeJob) return json(res, { ok: false, error: '任务运行中，请先停止' }, 409);
-    try { fs.rmSync(VECTOR_META_FILE, { force: true }); fs.rmSync(VECTOR_DATA_FILE, { force: true }); } catch {}
+    closeVectorDb();
+    try {
+      for (const f of [VECTOR_DB_FILE, `${VECTOR_DB_FILE}-wal`, `${VECTOR_DB_FILE}-shm`, VECTOR_META_FILE, VECTOR_DATA_FILE]) {
+        fs.rmSync(f, { force: true });
+      }
+    } catch {}
     vectorStore.meta = null;
     vectorStore.vectors = null;
     vectorStore.norms = null;
@@ -2900,8 +3959,8 @@ ${contextText}
     const limit = Math.min(Number(url.searchParams.get('limit')) || 5, 20);
     if (!q) return json(res, { error: '缺少查询词' }, 400);
     searchSemantic(q, { prefix, limit }).then(hits => {
-      return json(res, { hits: hits.map(h => ({ path: h.rel, line: h.line, heading: h.heading, text: h.text, score: Math.round(h.score * 1000) / 1000 })) });
-    }).catch(e => json(res, { error: e.message || '检索失败' }, 500));
+      return json(res, { ok: true, hits: hits.map(h => ({ path: h.rel, line: h.line, heading: h.heading, text: h.text, score: Math.round(h.score * 1000) / 1000 })) });
+    }).catch(e => json(res, { ok: false, error: e.message || '检索失败', hits: [] }, 503));
     return;
   }
   if (url.pathname === '/api/doc-import' && req.method === 'GET') {
@@ -2982,6 +4041,12 @@ ${contextText}
     if (importStore.activeJob) importStore.activeJob.stop = true;
     return json(res, { ok: true });
   }
+  if (url.pathname.startsWith('/api/bookmarks')) {
+    if (await handleBookmarksApi(url, req, res)) return;
+  }
+  if (url.pathname.startsWith('/api/calendar')) {
+    if (await handleCalendarApi(url, req, res)) return;
+  }
   const file = url.pathname === '/' ? '/index.html' : url.pathname;
   const abs = path.resolve(APP, 'public', '.' + file);
   if (!abs.startsWith(path.resolve(APP, 'public') + path.sep)) return json(res, { error: 'Not found' }, 404);
@@ -3000,7 +4065,12 @@ ${contextText}
       '.svg': 'image/svg+xml',
       '.ico': 'image/x-icon'
     };
-    res.writeHead(200, { 'Content-Type': types[ext] || 'application/octet-stream' });
+    // 本地工作台：HTML/CSS/JS 每次都取最新，避免浏览器启发式缓存导致改样式后看不到变化。
+    const isLiveAsset = ['.html', '.css', '.js', '.webmanifest'].includes(ext);
+    res.writeHead(200, {
+      'Content-Type': types[ext] || 'application/octet-stream',
+      'Cache-Control': isLiveAsset ? 'no-store, must-revalidate' : 'public, max-age=86400'
+    });
     const stream = fs.createReadStream(abs); stream.on('error', () => { if (!res.headersSent) json(res, { error: 'Not found' }, 404); else res.destroy(); }); stream.pipe(res);
   } catch { json(res, { error: 'Not found' }, 404); }
 }
@@ -3023,4 +4093,7 @@ server.listen(PORT, HOST, () => {
   if (vecMeta) vectorWatchSetup(metaRoots(vecMeta));
   // Qdrant 已配置时启动后台对账同步（延迟 10s 等服务就绪；数量一致时空转）
   if (qdrantUrl()) setTimeout(() => qdrantSyncJob(), 10000);
+  // 未登记项目扫描：启动 3s 后跑一次，之后每 30 分钟刷新（结果只进内存缓存）
+  setTimeout(computeUnregistered, 3000);
+  setInterval(computeUnregistered, UNREGISTERED_TTL_MS).unref?.();
 });

@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 node_modules/
 
 # Runtime state
@@ -23,3 +25,24 @@ __pycache__/
 .idea/
 .grok/
 .zcode/
+
+# 日历缓存（含个人日程，绝不入库）
+data/calendar-events.json
+data/calendar-*.json.tmp-*
+
+# 其他本地数据（个人书签/向量索引/导入状态）同样不应进入公开仓库
+data/bookmarks.json
+data/vector-*.bin
+data/vector-*.json
+data/doc-import-*.json
+data/*.bak
+data/*.bak-*
+data/vector-*.sqlite*
+
+# Local benchmarks, e2e screenshots/reports, and edit backups
+scripts/
+tests/
+docs/recovered-ui/
+docs/ui-*.md
+*.bak
+*.bak-*

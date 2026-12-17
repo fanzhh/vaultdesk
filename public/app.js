@@ -1,10 +1,43 @@
+// 适配子路径反向代理（如 /vaultdesk/）
+(function() {
+  const origFetch = window.fetch;
+  const prefix = location.pathname.startsWith('/vaultdesk') ? '/vaultdesk' : '';
+  if (prefix) {
+    window.fetch = function(input, init) {
+      if (typeof input === 'string') {
+        if (input.startsWith('/api/')) input = prefix + input;
+      } else if (input && typeof input.url === 'string' && input.url.startsWith('/api/')) {
+        input = new Request(prefix + input.url, input);
+      }
+      return origFetch.call(this, input, init);
+    };
+  }
+})();
+
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
 // Application State
 const state = {
-  mainView: 'daily', // 'daily' | 'tasks' | 'notes' | 'chat' | 'feeds' | 'settings'
+  mainView: 'daily', // 'daily' | 'tasks' | 'calendar' | 'notes' | 'chat' | 'feeds' | 'bookmarks' | 'settings'
+  cal: {
+    month: '',            // 'YYYY-MM' 当前展示月份
+    selected: '',         // 选中的日期 'YYYY-MM-DD'
+    events: [],           // 当前加载区间的事件
+    loaded: false,
+    loading: false,
+    syncing: false,
+    syncedAt: '',
+    source: '',
+    syncEnabled: false,
+    refreshing: false,
+    error: '',
+    week: [],        // 未来一周（今天 → 今天+6）
+    weekFrom: '',
+    inflight: null
+  },
   feeds: { sources: [], articles: [], activeKey: 'all', unreadOnly: false, loading: false, later: [] },
+  bm: { loaded: false, posts: [], categories: [], tags: [], counts: {}, job: null, filter: { status: 'new', category: null, tag: null, q: '' }, pollToken: 0 },
   notes: [],
   current: null, // Current note in Notes view
   folder: '',
@@ -27,7 +60,8 @@ const state = {
   selectedScope: '',
   taskSource: 'Inbox.md',
   settings: null,
-  settingsLoading: false
+  settingsLoading: false,
+  candidates: { status: 'all', page: 1, pageSize: 20 }
 };
 
 // Storage Keys
@@ -137,6 +171,30 @@ const I18N_EN = {
   '核心模块': 'MODULES',
   '每日日记': 'Daily Note',
   '事项清单': 'Tasks',
+  '项目状态': 'Projects',
+  'LifeOS 项目大纲': 'LifeOS project states',
+  '本地级': 'Local-only',
+  '公网级': 'Public',
+  '休眠': 'Dormant',
+  '下一步': 'Next',
+  '阻塞': 'Blocked',
+  '关键决策': 'Decisions',
+  '暂无项目': 'No projects',
+  '项目状态加载失败': 'Failed to load projects',
+  'N天未更新': 'N d stale',
+  '未更新': 'stale',
+  '状态待补': 'State stale',
+  '代码新 N 天': 'code N d newer',
+  '上次活动': 'Last activity',
+  '处未提交': 'uncommitted',
+  '状态文件日期': 'PROJECT_STATE.md date',
+  '未登记项目': 'Unregistered',
+  '~/projects 里近 30 天有改动、vault 里没有状态文件': 'changed in ~/projects within 30 days, no state file',
+  '登记': 'Register',
+  '已登记': 'Registered',
+  '登记失败': 'Register failed',
+  '为 N 生成项目状态骨架？': 'Create a project state skeleton for N?',
+  '只创建 PROJECT_STATE.md，内容留待补写，不覆盖已有文件。': 'Only creates PROJECT_STATE.md; content is left as TODO and existing files are never overwritten.',
   '资讯聚合': 'Feeds',
   '全部笔记': 'All Notes',
   '知识问答': 'Ask Vault',
@@ -199,6 +257,20 @@ const I18N_EN = {
   '✏️ 编辑': '✏️ Edit',
   '↓ 下载 .md': '↓ Download .md',
   '当日待办与已办事项': "Today's Tasks",
+  '每日阅读': 'Daily Reading',
+  '暂无阅读记录': 'No reading yet',
+  '{n} 页': '{n} pages',
+  '{n} 本': '{n} books',
+  '连续 {n} 天': '{n}-day streak',
+  '最近阅读 {d}': 'Last read {d}',
+  '当天没有 KOReader 阅读记录': 'No KOReader reading recorded this day',
+  '<1分钟': '<1 min',
+  '{h}小时{m}分': '{h}h {m}m',
+  '{h}小时': '{h}h',
+  '{m}分钟': '{m} min',
+  'KOReader 统计数据库（可选）': 'KOReader statistics DB (optional)',
+  '留空 = 自动探测坚果云 ebook/statistics.sqlite3': 'Empty = auto-detect Nutstore ebook/statistics.sqlite3',
+  '每日日记页的「每日阅读」区块从这里读取 KOReader 阅读时长与页数。留空时自动探测 ~/Nutstore Files/ebook/statistics.sqlite3 与「我的坚果云」下的同名文件；填 off 关闭该区块。支持 ~ 开头的路径。': 'The Daily Reading block on the daily page reads KOReader reading time and pages from here. Leave empty to auto-detect ~/Nutstore Files/ebook/statistics.sqlite3 (or the 我的坚果云 folder); set to off to hide the block. ~ paths are supported.',
   '待办 {n} 项': '{n} to do',
   '已办 {n} 项': '{n} done',
   '打开待办中心 ➔': 'Open Tasks ➔',
@@ -330,6 +402,52 @@ const I18N_EN = {
   '收件箱待办池 (未设定日期)': 'Inbox pool (no date)',
   '当前分类下没有匹配的事项': 'No matching tasks in this view',
   '待办事项与任务流': 'Tasks & Workflow',
+  // 工作日历
+  '工作日历': 'Calendar',
+  '日程': 'Event',
+  '全天': 'All day',
+  '检查': 'Inspection',
+  '案件': 'Case',
+  '抽样': 'Sampling',
+  '处置': 'Action',
+  '协查': 'Assistance',
+  '文件': 'Document',
+  '企业': 'Company',
+  '投诉': 'Complaint',
+  '培训': 'Training',
+  '信息': 'Info',
+  '其他': 'Other',
+  '年': '-',
+  '月': '',
+  '一': 'Mon',
+  '二': 'Tue',
+  '三': 'Wed',
+  '四': 'Thu',
+  '五': 'Fri',
+  '六': 'Sat',
+  '日': 'Sun',
+  '同步中…': 'Syncing…',
+  '🔄 同步': '🔄 Sync',
+  '本地缓存': 'Local cache',
+  '未配置同步命令': 'No sync command configured',
+  '上次同步: {s}': 'Last sync: {s}',
+  '尚未同步': 'Never synced',
+  '后台刷新中…': 'Refreshing in background…',
+  '正在读取数据源…': 'Reading data source…',
+  '未来一周': 'Next 7 days',
+  '进行中': 'In progress',
+  '无安排': 'Free',
+  '见上方进行中': 'see In progress above',
+  '同步出错': 'Sync error',
+  '这一天没有日程': 'No events on this day',
+  '日程已同步：{n} 条': 'Calendar synced: {n} events',
+  '同步失败': 'Sync failed',
+  '当日日程': "Today's schedule",
+  '打开日历 ➔': 'Open calendar ➔',
+  '当天没有日程': 'No events scheduled',
+  '近期日程': 'Upcoming',
+  '未来 {n} 天': 'next {n} days',
+  '还有 {n} 项…': '+{n} more…',
   '数据源: {s}': 'Source: {s}',
   '待办已写回': 'Tasks written back',
   '知识库笔记': 'Vault Notes',
@@ -345,6 +463,17 @@ const I18N_EN = {
   '取消': 'Cancelled',
   '等待': 'Waiting',
   '已标记为{s}': 'Marked as {s}',
+  '全部': 'All',
+  '上一页': 'Prev',
+  '下一页': 'Next',
+  '第 {x} / {y} 页': 'Page {x} / {y}',
+  '共 {n} 条，显示 {a}–{b}': '{n} items · showing {a}–{b}',
+  '当前状态下没有候选帖子': 'No candidate posts in this status',
+  '原文 {n}': 'Source {n}',
+  '打开原文（新窗口）': 'Open source (new window)',
+  '打开原文 {n}（新窗口）': 'Open source {n} (new window)',
+  '候选帖子分页': 'Candidate pagination',
+  '标记为{s}': 'Mark as {s}',
   // ---- 稍后读补充 ----
   '切换读完状态': 'Toggle read status',
   '从稍后读移除': 'Remove from Read Later',
@@ -613,7 +742,55 @@ const I18N_EN = {
   '导入任务已启动': 'Import job started',
   '更新失败': 'Update failed',
   '点击选择或输入名称过滤': 'Click to pick, or type to filter by name',
-  '⚠️ 模型未返回有效回答（素材已检索到，见下方来源）。请检查所选模型服务是否正常，或换一个模型重试。': '⚠️ The model returned no answer (sources were retrieved and are listed below). Check that the selected model service is working, or try another model.'
+  '⚠️ 模型未返回有效回答（素材已检索到，见下方来源）。请检查所选模型服务是否正常，或换一个模型重试。': '⚠️ The model returned no answer (sources were retrieved and are listed below). Check that the selected model service is working, or try another model.',
+  '语义检索本次未使用，回答仍基于结构化数据和关键词素材。': 'Semantic retrieval was unavailable; this answer still uses structured data and keyword sources.',
+  'X 书签': 'X Bookmarks',
+  '书签回顾': 'Bookmark Review',
+  '🔄 同步书签': '🔄 Sync Bookmarks',
+  '搜索总结、原文、笔记…': 'Search summaries, posts, notes…',
+  '待回顾': 'To Review',
+  '已回顾': 'Reviewed',
+  '稍后再看': 'Snoozed',
+  '已取消书签': 'Unbookmarked',
+  '已归档': 'Archived',
+  '精选': 'Starred',
+  '全部帖子': 'All Posts',
+  '类别': 'Categories',
+  '常用标签': 'Top Tags',
+  '同步中…': 'Syncing…',
+  '正在抓取 X 书签…': 'Scraping X bookmarks…',
+  '正在分析 {n}/{total}': 'Analyzing {n}/{total}',
+  '请在 Ego Lite 浏览器中登录 x.com 后重试': 'Sign in to x.com in the Ego Lite browser and retry',
+  '本地模型服务（Ollama）不可用，剩余帖子仍待分析': 'Local model service (Ollama) is unavailable; remaining posts stay pending',
+  '同步失败：{msg}': 'Sync failed: {msg}',
+  '同步完成，新增 {n} 条': 'Sync done, {n} new',
+  '没有新书签': 'No new bookmarks',
+  '将同时在 x.com 上移除这条书签，此操作在 X 端不可逆。确定继续吗？': 'This will also remove the bookmark on x.com, which is irreversible there. Continue?',
+  '已在 X 上取消书签': 'Bookmark removed on X',
+  '取消书签失败': 'Failed to unbookmark',
+  '分析中…': 'Analyzing…',
+  '分析失败': 'Analysis failed',
+  '原文': 'Original post',
+  '✓ 已回顾': '✓ Reviewed',
+  '↺ 回到待回顾': '↺ To Review',
+  '✗ 取消书签': '✗ Unbookmark',
+  '◔ 稍后': '◔ Snooze',
+  '★ 精选': '★ Star',
+  '✎ 笔记': '✎ Note',
+  '↻ 重新分析': '↻ Re-analyze',
+  '⬇ 归档': '⬇ Archive',
+  '输入笔记（留空删除）': 'Enter note (leave empty to remove)',
+  '笔记已保存': 'Note saved',
+  '新建类别（输入名称）': 'New category (type a name)',
+  '输入新类别名称': 'Enter new category name',
+  '共 {n} 条书签': '{n} bookmarks',
+  '发送到 Kindle': 'Send to Kindle',
+  '已发送到 Kindle 邮箱': 'Sent to Kindle',
+  '保存到知识库': 'Save to Knowledge Base',
+  '已保存到知识库': 'Saved to knowledge base',
+  '暂无书签，点「同步书签」拉取': 'No bookmarks yet — click "Sync Bookmarks" to pull',
+  '没有符合条件的书签': 'No matching bookmarks',
+  '操作失败': 'Action failed'
 };
 
 let LANG = (() => {
@@ -1137,6 +1314,277 @@ async function loadDailyInsights(date) {
   });
 }
 
+// 每日阅读：KOReader 统计数据库（服务端只读打开）在当日的阅读详情
+async function loadDailyReading(date) {
+  const box = $('#dailyReadingBox');
+  if (!box || box.dataset.date !== date) return;
+  let data;
+  try {
+    data = await api(`/api/daily/reading?date=${encodeURIComponent(date)}`);
+  } catch { box.innerHTML = ''; return; }
+  // 等待期间切换了日期/视图导致 DOM 被重渲染——丢弃过期结果
+  if (!box.isConnected || box.dataset.date !== date) return;
+  if (!data || !data.enabled || !data.available) { box.innerHTML = ''; return; }
+
+  const summary = data.summary || {};
+  const books = Array.isArray(data.books) ? data.books : [];
+  const recent = Array.isArray(data.recentDays) ? data.recentDays : [];
+  const hasReading = books.length > 0;
+
+  const fmtDuration = (sec) => {
+    let total = Math.max(0, Math.round(Number(sec) || 0));
+    if (total < 60) return t('<1分钟');
+    let h = Math.floor(total / 3600);
+    let m = Math.round((total % 3600) / 60);
+    if (m === 60) { h += 1; m = 0; }
+    if (h && m) return t('{h}小时{m}分', { h, m });
+    if (h) return t('{h}小时', { h });
+    return t('{m}分钟', { m: m || 1 });
+  };
+  const cleanAuthors = (value) => {
+    const text = String(value || '').trim();
+    return !text || /^n\/?a$/i.test(text) ? '' : text;
+  };
+  const shortDate = (value) => String(value || '').slice(5);
+
+  const badges = hasReading ? `
+    <span class="badge badge-draft" style="font-size:10px">${escapeHTML(fmtDuration(summary.durationSec))}</span>
+    <span class="badge" style="font-size:10px">${t('{n} 页', { n: summary.pages || 0 })}</span>
+    <span class="badge" style="font-size:10px">${t('{n} 本', { n: summary.booksCount || books.length })}</span>
+    ${Number(summary.streakDays) >= 2 ? `<span class="badge badge-success" style="font-size:10px">${t('连续 {n} 天', { n: summary.streakDays })}</span>` : ''}
+  ` : `<span class="badge" style="font-size:10px">${t('暂无阅读记录')}</span>`;
+
+  let rightText = '';
+  if (hasReading && summary.firstTime && summary.lastTime) {
+    rightText = `${summary.firstTime}–${summary.lastTime}`;
+  } else if (recent.length) {
+    rightText = t('最近阅读 {d}', { d: recent[0].date });
+  }
+
+  const bookHtml = books.map((book) => {
+    const author = cleanAuthors(book.authors);
+    const pct = book.progressPct == null ? null : Math.max(0, Math.min(100, Number(book.progressPct)));
+    return `
+      <div class="daily-reading-book">
+        <div class="daily-reading-book-head">
+          <span class="daily-reading-book-title">${escapeHTML(book.title || '')}</span>
+          ${author ? `<span class="daily-reading-book-author">${escapeHTML(author)}</span>` : ''}
+          <span class="daily-reading-book-meta">${escapeHTML(fmtDuration(book.durationSec))} · ${t('{n} 页', { n: book.pagesRead || 0 })}${pct == null ? '' : ` · ${pct}%`}</span>
+        </div>
+        ${pct == null ? '' : `<div class="daily-reading-progress" title="${pct}%"><span class="daily-reading-progress-fill" style="width:${pct}%"></span></div>`}
+      </div>`;
+  }).join('');
+
+  const recentHtml = recent.length ? `
+    <div class="daily-reading-recent">
+      ${recent.map((day) => `<a href="javascript:void(0)" class="daily-reading-chip${day.date === date ? ' is-current' : ''}" data-date="${escapeHTML(day.date)}">${escapeHTML(shortDate(day.date))} · ${escapeHTML(fmtDuration(day.durationSec))}</a>`).join('')}
+    </div>` : '';
+
+  box.innerHTML = `
+    <details class="daily-reading-widget" ${hasReading ? 'open' : ''}>
+      <summary class="daily-reading-summary">
+        <div class="summary-left">
+          <span>📖</span>
+          <span>${t('每日阅读')}</span>
+          ${badges}
+        </div>
+        <div class="summary-right">
+          ${rightText ? `<span>${escapeHTML(rightText)}</span>` : ''}
+          <span>▾</span>
+        </div>
+      </summary>
+      <div class="daily-reading-body">
+        ${hasReading ? `<div class="daily-reading-list">${bookHtml}</div>` : `<div class="daily-reading-empty">${t('当天没有 KOReader 阅读记录')}</div>`}
+        ${recentHtml}
+      </div>
+    </details>
+  `;
+
+  box.querySelectorAll('.daily-reading-chip').forEach((chip) => {
+    chip.onclick = (e) => {
+      e.preventDefault();
+      const day = chip.dataset.date;
+      if (!day || day === date) return;
+      const from = currentLoc();
+      openDaily(day);
+      recordNav(from);
+    };
+  });
+}
+
+const SCALE_SCORE_RE = /^([^\n：:]{1,24}?)\s*[：:]\s*(\d+)?\s*\/\s*10$/;
+
+function clampScaleScore(n) {
+  return Math.max(0, Math.min(10, n));
+}
+
+function escapeRegExpLiteral(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function writeScaleScore(content, item, value) {
+  const n = clampScaleScore(value);
+  const re = new RegExp(`^([-*]\\s*${escapeRegExpLiteral(item)}\\s*[：:])\\s*(?:\\d+)?\\s*/\\s*10\\s*$`, 'm');
+  if (!re.test(content)) return null;
+  return content.replace(re, `$1${n}/10`);
+}
+
+function mountScaleScores(container, note) {
+  if (!container || !note?.path || note.generated) return;
+  for (const h3 of [...container.querySelectorAll('h3')]) {
+    const found = [];
+    let el = h3.nextElementSibling;
+    while (el && el.tagName !== 'H2' && el.tagName !== 'H3') {
+      const next = el.nextElementSibling;
+      const lis = el.tagName === 'UL' || el.tagName === 'OL'
+        ? [...el.querySelectorAll(':scope > li')]
+        : (el.tagName === 'LI' ? [el] : []);
+      lis.forEach((li) => {
+        const m = li.textContent.trim().match(SCALE_SCORE_RE);
+        if (!m) return;
+        const stored = m[2] == null || m[2] === '' ? null : clampScaleScore(Number(m[2]));
+        found.push({ li, item: m[1].trim(), stored });
+      });
+      el = next;
+    }
+    if (!found.length) continue;
+
+    const form = document.createElement('div');
+    form.className = 'scale-score-form';
+    form.innerHTML = `<div class="scale-score-scale">${escapeHTML(t('0 最低，10 最高'))}</div>` + found.map((row) => {
+      const shown = row.stored == null ? 0 : row.stored;
+      const minusOff = row.stored === 0;
+      const plusOff = shown === 10;
+      return `<div class="scale-score-row" data-scale-item="${escapeHTML(row.item)}" data-scale-stored="${row.stored == null ? '' : row.stored}">
+        <span class="scale-score-name">${escapeHTML(row.item)}</span>
+        <button type="button" class="scale-step" data-scale-delta="-1" aria-label="${escapeHTML(t('{s}减1', { s: row.item }))}" ${minusOff ? 'disabled' : ''}>−</button>
+        <span class="scale-score-val${row.stored == null ? ' is-unset' : ''}">${shown}</span>
+        <span class="scale-score-max">/10</span>
+        <button type="button" class="scale-step" data-scale-delta="1" aria-label="${escapeHTML(t('{s}加1', { s: row.item }))}" ${plusOff ? 'disabled' : ''}>+</button>
+      </div>`;
+    }).join('');
+
+    const first = found[0].li;
+    const anchor = (first.parentElement && (first.parentElement.tagName === 'UL' || first.parentElement.tagName === 'OL') && first.parentElement.contains(h3) === false)
+      ? first.parentElement
+      : first;
+    anchor.before(form);
+    const parents = new Set();
+    found.forEach((row) => {
+      if (row.li.parentElement) parents.add(row.li.parentElement);
+      row.li.remove();
+    });
+    parents.forEach((p) => {
+      if ((p.tagName === 'UL' || p.tagName === 'OL') && !p.querySelector('li')) p.remove();
+    });
+
+    form.querySelectorAll('.scale-step').forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled || dailyTaskWriteLock) return;
+        const row = btn.closest('.scale-score-row');
+        const item = row?.dataset.scaleItem;
+        const delta = Number(btn.dataset.scaleDelta);
+        if (!item || !Number.isInteger(delta)) return;
+        const raw = row.dataset.scaleStored;
+        const stored = raw === '' ? null : Number(raw);
+        const shown = stored == null ? 0 : stored;
+        let next = clampScaleScore(shown + delta);
+        if (delta < 0 && stored == null) next = 0;
+        if (stored != null && next === stored) return;
+        const current = state.dailyNote?.path === note.path ? state.dailyNote : note;
+        const nextContent = writeScaleScore(current.content || '', item, next);
+        if (nextContent == null) {
+          showToast(t('这条分值对不上原文，没有写入'));
+          return;
+        }
+        dailyTaskWriteLock = true;
+        try {
+          await writeNote({ path: note.path, content: nextContent });
+          saveDrafts(drafts().filter((d) => d.path !== note.path));
+          state.dailyNote = { ...current, content: nextContent, draft: false, exists: true, generated: false };
+          row.dataset.scaleStored = String(next);
+          const val = row.querySelector('.scale-score-val');
+          if (val) {
+            val.textContent = String(next);
+            val.classList.remove('is-unset');
+          }
+          const minus = row.querySelector('[data-scale-delta="-1"]');
+          const plus = row.querySelector('[data-scale-delta="1"]');
+          if (minus) minus.disabled = next === 0;
+          if (plus) plus.disabled = next === 10;
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          dailyTaskWriteLock = false;
+        }
+      };
+    });
+  }
+}
+
+let dailyTaskWriteLock = false;
+function bindDailyMdTasks(container, note) {
+  if (!container || !note?.path || note.generated) return;
+  container.querySelectorAll('.md-task-row').forEach((row) => {
+    const idx = Number(row.dataset.mdTask);
+    if (!Number.isInteger(idx)) return;
+    row.style.cursor = 'pointer';
+    const markEl = row.querySelector('.md-task-mark');
+    if (markEl) {
+      markEl.removeAttribute('aria-hidden');
+      markEl.setAttribute('role', 'checkbox');
+      markEl.tabIndex = 0;
+      markEl.setAttribute('aria-checked', row.dataset.mdStatus === 'done' ? 'true' : 'false');
+      markEl.setAttribute('aria-label', t(row.dataset.mdStatus === 'done' ? '取消完成' : '标记完成'));
+    }
+    const toggle = async (e) => {
+      if (e.target.closest('a, button')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (dailyTaskWriteLock) return;
+      const current = state.dailyNote?.path === note.path ? state.dailyNote : note;
+      const source = current.content || '';
+      const shown = String(source)
+        .replace(/^## 今日待办[\s\S]*?(?=^## 健康)/m, '')
+        .replace(/^## 今日完成\s*\n```dataview[\s\S]*?```\s*/m, '')
+        .replace(/^## 今日笔记\s*\n```dataview[\s\S]*?```\s*/m, '')
+        .replace(/```dataview[\s\S]*?```/g, '\n')
+        .replace(/^#\s+\d{4}-\d{2}-\d{2}[^\n]*\n?/, '')
+        .replace(/\n---\s*\n\*模板版本:[\s\S]*$/, '');
+      const sourceIndex = mapDisplayTaskToSource(source, shown, idx);
+      if (sourceIndex < 0) {
+        showToast(t('这条勾选对不上原文，没有写入'));
+        return;
+      }
+      const nextStatus = (row.dataset.mdStatus || 'pending') === 'done' ? 'pending' : 'done';
+      const nextContent = applyCandidateStatus(source, sourceIndex, nextStatus);
+      if (nextContent === source) return;
+      const pane = document.querySelector('.view-pane.active');
+      const scrollTop = pane ? pane.scrollTop : 0;
+      dailyTaskWriteLock = true;
+      try {
+        await writeNote({ path: note.path, content: nextContent });
+        saveDrafts(drafts().filter((d) => d.path !== note.path));
+        const updated = { ...current, content: nextContent, draft: false, exists: true, generated: false };
+        state.dailyNote = updated;
+        renderDaily(updated);
+        const pane2 = document.querySelector('.view-pane.active');
+        if (pane2) pane2.scrollTop = scrollTop;
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        dailyTaskWriteLock = false;
+      }
+    };
+    row.onclick = toggle;
+    if (markEl) {
+      markEl.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') toggle(e);
+      };
+    }
+  });
+}
+
 function renderDaily(note) {
   const container = $('#dailyContainer');
   if (!container) return;
@@ -1144,13 +1592,11 @@ function renderDaily(note) {
   const prev = shiftDate(note.date, -1);
   const next = shiftDate(note.date, 1);
 
-  // Status Badge
+  // Status Badge: 正常已建档不抢占视觉焦点；仅在未建档或存在本地草稿时提示
   let statusBadge = '';
   if (note.draft) {
     statusBadge = `<span class="badge badge-draft">✎ ${t('临时草稿')}</span>`;
-  } else if (note.exists) {
-    statusBadge = `<span class="badge badge-success">✓ ${t('知识库已归档')}</span>`;
-  } else {
+  } else if (!note.exists) {
     statusBadge = `<span class="badge badge-warning">◌ ${t('当日未建档')}</span>`;
   }
 
@@ -1236,19 +1682,24 @@ function renderDaily(note) {
           <button class="date-nav-btn" id="btnNextDay" title="${t('后一天 (快捷键: →)')}">${t('后一天')} ▶</button>
           ${statusBadge}
         </div>
-        <div class="daily-actions">
-          ${note.exists || note.draft ? `
-            <button class="btn btn-secondary" id="btnEditDaily">${t('✏️ 编辑')}</button>
-            <button class="btn btn-secondary" id="btnDownloadDaily">${t('↓ 下载 .md')}</button>
-          ` : ''}
-        </div>
       </div>
     </div>
     ${taskWidgetHtml}
+    ${dailyScheduleWidgetHtml(note.date)}
+    ${dailyWeekWidgetHtml()}
+    <div id="dailyReadingBox" data-date="${escapeHTML(note.date)}"></div>
+    ${note.exists || note.draft ? `
+      <div class="daily-actions-card">
+        <div class="daily-actions">
+          <button class="btn btn-secondary" id="btnEditDaily">${t('✏️ 编辑')}</button>
+          <button class="btn btn-secondary" id="btnDownloadDaily">${t('↓ 下载 .md')}</button>
+        </div>
+      </div>` : ''}
     ${paperBody}
   `;
 
   loadDailyInsights(note.date);
+  loadDailyReading(note.date);
 
   // Bind Events for Daily
   $('#btnPrevDay').onclick = () => { const from = currentLoc(); openDaily(prev); recordNav(from); };
@@ -1291,6 +1742,36 @@ function renderDaily(note) {
   const taskWidget = $('#dailyTasksList');
   if (taskWidget) bindTaskEvents(taskWidget);
   bindWikilinks($('#dailyMarkdownBody'));
+  bindDailyMdTasks($('#dailyMarkdownBody'), note);
+  mountScaleScores($('#dailyMarkdownBody'), note);
+
+  const gotoCalFromDailyWeek = $('#gotoCalendarFromDailyWeek');
+  if (gotoCalFromDailyWeek) {
+    gotoCalFromDailyWeek.onclick = (e) => {
+      e.preventDefault();
+      const from = currentLoc();
+      switchMainView('calendar');
+      recordNav(from);
+    };
+  }
+
+  const gotoCalFromDaily = $('#gotoCalendarFromDaily');
+  if (gotoCalFromDaily) {
+    gotoCalFromDaily.onclick = (e) => {
+      e.preventDefault();
+      const from = currentLoc();
+      switchMainView('calendar');
+      recordNav(from);
+    };
+  }
+  // 日程数据首次访问时后台加载，加载完补渲染当前日记页（不阻塞正文）
+  if (!state.cal.loaded && state.mainView === 'daily') {
+    loadCalendar()
+      .then(() => (state.cal.weekFrom ? null : loadWeekAgenda()))
+      .then(() => {
+        if (state.mainView === 'daily' && state.dailyNote && state.dailyNote.date === note.date) renderDaily(state.dailyNote);
+      });
+  }
 }
 
 function editDailyNote(note) {
@@ -1330,6 +1811,372 @@ function editDailyNote(note) {
       showToast(e.message);
     }
   };
+}
+
+// ==========================================================================
+// VIEW: 🗂 PROJECTS STATE PANEL (LifeOS 项目状态面板)
+// ==========================================================================
+const projectsState = { list: null, unregistered: [], scannedAt: 0, scanning: false, loading: false, filter: 'all', query: '' };
+
+async function loadProjectsList(force = false) {
+  if (projectsState.list && !force) return projectsState.list;
+  projectsState.loading = true;
+  try {
+    const r = await fetch('/api/projects');
+    const d = await r.json();
+    projectsState.list = Array.isArray(d.projects) ? d.projects : [];
+    projectsState.unregistered = Array.isArray(d.unregistered) ? d.unregistered : [];
+    projectsState.scannedAt = Number(d.unregisteredScannedAt) || 0;
+    projectsState.scanning = !!d.unregisteredScanning;
+  } catch (e) {
+    projectsState.list = [];
+    projectsState.unregistered = [];
+    showToast(`${t('项目状态加载失败')}: ${e.message || e}`);
+  } finally {
+    projectsState.loading = false;
+  }
+  return projectsState.list;
+}
+
+// 从代码目录登记：生成 PROJECT_STATE.md 骨架（服务端不覆盖已有文件）
+async function registerProject(item, btn) {
+  if (!confirm(`${t('为 N 生成项目状态骨架？').replace('N', item.dirLabel)}\n\n${t('只创建 PROJECT_STATE.md，内容留待补写，不覆盖已有文件。')}`)) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/projects/scaffold', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: item.name, dir: item.dir }),
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+    showToast(`✅ ${t('已登记')} ${d.name} → ${d.path}`);
+    await loadProjectsList(true);
+    updateProjectBadge(projectsState.list);
+    renderProjectsView();
+  } catch (e) {
+    showToast(`❌ ${t('登记失败')}: ${e.message || e}`);
+    btn.disabled = false;
+  }
+}
+
+function renderProjectsView() {
+  const container = $('#projectsContainer');
+  if (!container) return;
+  if (projectsState.loading || !projectsState.list) {
+    container.innerHTML = `<div class="empty-hint">${t('加载中…')}</div>`;
+    loadProjectsList().then((list) => { if (state.mainView === 'projects') renderProjectsView(); updateProjectBadge(list); });
+    return;
+  }
+  const list = projectsState.list;
+  const filter = projectsState.filter;
+  const q = (projectsState.query || '').trim().toLowerCase();
+  const matchQuery = (p) => !q || [p.name, p.goal, ...(p.next || []), ...(p.blockers || [])]
+    .filter(Boolean).join(' ').toLowerCase().includes(q);
+  // 代码目录近期有改动（codeFresh）就不算休眠，哪怕状态文件是旧的；只标「状态待补」
+  const isLive = (p) => !p.error && (!p.stale || !!p.codeFresh);
+  const isDormant = (p) => !p.error && !!p.stale && !p.codeFresh;
+  const searched = list.filter(matchQuery);
+  const shown = searched.filter((p) => {
+    if (filter === 'active') return isLive(p);
+    if (filter === 'stale') return isDormant(p);
+    if (filter === 'error') return !!p.error;
+    return true;
+  });
+  const counts = {
+    all: list.length,
+    active: list.filter(isLive).length,
+    stale: list.filter(isDormant).length,
+    error: list.filter((p) => !!p.error).length,
+  };
+
+  // 卡片只做轻量清洗：去掉 **加粗**/`代码`/链接语法，长目标截断，避免一行 Markdown 把卡片撑爆
+  const clean = (s, max = 160) => {
+    const plain = String(s || '')
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\*\*|__|`+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return plain.length > max ? `${plain.slice(0, max)}…` : plain;
+  };
+  const renderCard = (p) => {
+    const compBadge = p.compliance === '本地级'
+      ? `<span class="pj-badge pj-local">🔒 ${t('本地级')}</span>`
+      : (p.compliance ? `<span class="pj-badge pj-public">🌐 ${t('公网级')}</span>` : '');
+    const staleBadge = (p.stale && !p.error && !p.codeFresh) ? `<span class="pj-badge pj-stale">💤 ${p.daysSinceUpdate != null ? t('N天未更新').replace('N', p.daysSinceUpdate) : t('未更新')}</span>` : '';
+    const needBadge = (p.statusNeedsUpdate && !p.error)
+      ? `<span class="pj-badge pj-need">📝 ${t('状态待补')}${p.activityNewerDays != null ? ` · ${t('代码新 N 天').replace('N', p.activityNewerDays)}` : ''}</span>` : '';
+    const errBadge = p.error ? `<span class="pj-badge pj-err">⚠ ${escapeHTML(p.error)}</span>` : '';
+    // 机器侧活动：最后提交/改动 + 未提交数。没有映射到代码目录时这一行不出现。
+    const actLine = p.lastActivity
+      ? `<div class="pj-activity">⚙ ${t('上次活动')} ${escapeHTML(p.lastActivity)}${p.activitySource === 'git' ? ' · git' : ''}${p.activityDirty ? ` · ${p.activityDirty} ${t('处未提交')}` : ''}</div>`
+      : '';
+    const goal = p.goal ? `<div class="pj-goal">${escapeHTML(clean(p.goal, 220))}</div>` : '';
+    const nextList = p.next || [];
+    const firstNext = nextList.length
+      ? `<div class="pj-next"><span class="pj-next-arrow">→</span><span class="pj-next-text">${escapeHTML(clean(nextList[0], 90))}</span>${nextList.length > 1 ? `<em class="pj-next-more">+${nextList.length - 1}</em>` : ''}</div>`
+      : '';
+    const hasMore = nextList.length > 1 || (p.blockers && p.blockers.length) || (p.decisions && p.decisions.length);
+    const more = hasMore ? `<details class="pj-more">
+        <summary>${t('展开')}</summary>
+        ${nextList.length > 1 ? `<div class="pj-sec"><span class="pj-sec-label">${t('下一步')}</span><ul>${nextList.slice(1).map((n) => `<li>${escapeHTML(clean(n, 200))}</li>`).join('')}</ul></div>` : ''}
+        ${(p.blockers && p.blockers.length) ? `<div class="pj-sec pj-blockers"><span class="pj-sec-label">${t('阻塞')}</span><ul>${p.blockers.map((b) => `<li>${escapeHTML(clean(b, 200))}</li>`).join('')}</ul></div>` : ''}
+        ${(p.decisions && p.decisions.length) ? `<div class="pj-sec"><span class="pj-sec-label">${t('关键决策')}</span><ul>${p.decisions.map((d) => `<li>${escapeHTML(clean(d, 200))}</li>`).join('')}</ul></div>` : ''}
+      </details>` : '';
+    return `<div class="pj-card" data-pj-path="${escapeHTML(p.path)}">
+      <div class="pj-head">
+        <span class="pj-name">${escapeHTML(p.name)}</span>
+        <span class="pj-updated" title="${t('状态文件日期')}">${escapeHTML(p.updated || '')}</span>
+      </div>
+      <div class="pj-badges">${compBadge}${staleBadge}${needBadge}${errBadge}</div>
+      ${actLine}${goal}${firstNext}${more}
+    </div>`;
+  };
+  // 休眠项目用单行列表：只有名字、目标摘要和日期，避免三十张卡把页面拉得很长
+  const renderRow = (p) => `<div class="pj-row" data-pj-path="${escapeHTML(p.path)}">
+      <span class="pj-row-name">${escapeHTML(p.name)}</span>
+      <span class="pj-row-goal">${escapeHTML(clean(p.goal, 90))}</span>
+      <span class="pj-row-date${p.lastActivity && p.lastActivity !== p.updated ? ' has-activity' : ''}" title="${p.lastActivity && p.lastActivity !== p.updated ? t('上次活动') : t('状态文件日期')}">${p.lastActivity && p.lastActivity !== p.updated ? '⚙ ' : ''}${escapeHTML(p.lastActivity || p.updated || '')}</span>
+    </div>`;
+
+  // 分组：进行中 / 休眠 / 异常（只在「全部」视图分组，避免筛选时空标题）
+  let bodyHtml = '';
+  if (filter === 'all') {
+    const groups = [
+      { key: 'active', title: `🟢 ${t('进行中')}`, items: shown.filter(isLive) },
+      { key: 'stale', title: `💤 ${t('休眠')}`, items: shown.filter(isDormant) },
+      { key: 'error', title: `⚠ ${t('缺状态文件')}`, items: shown.filter((p) => !!p.error) },
+    ].filter((g) => g.items.length);
+    bodyHtml = groups.map((g) => `
+      <div class="pj-group">
+        <div class="pj-group-head"><span class="pj-group-title">${g.title}</span><span class="pj-group-count">${g.items.length}</span></div>
+        ${g.key === 'stale'
+          ? `<div class="pj-list">${g.items.map(renderRow).join('')}</div>`
+          : `<div class="pj-grid">${g.items.map(renderCard).join('')}</div>`}
+      </div>`).join('');
+  } else if (filter === 'stale') {
+    bodyHtml = `<div class="pj-list">${shown.map(renderRow).join('')}</div>`;
+  } else {
+    bodyHtml = `<div class="pj-grid">${shown.map(renderCard).join('')}</div>`;
+  }
+
+  // 未登记项目：~/projects 里近期有改动、vault 里没有状态文件的 git 仓库（只在「全部」且无搜索词时显示）
+  const unreg = (filter === 'all' && !q) ? (projectsState.unregistered || []) : [];
+  const unregHtml = unreg.length ? `
+    <div class="pj-group pj-unreg">
+      <div class="pj-group-head">
+        <span class="pj-group-title">📥 ${t('未登记项目')}</span>
+        <span class="pj-group-count">${unreg.length}</span>
+        <span class="pj-unreg-hint">${t('~/projects 里近 30 天有改动、vault 里没有状态文件')}</span>
+      </div>
+      <div class="pj-list">${unreg.map((u) => `<div class="pj-row pj-unreg-row">
+        <span class="pj-row-name">${escapeHTML(u.name)}</span>
+        <span class="pj-row-goal">${escapeHTML(u.dirLabel || '')}</span>
+        <span class="pj-row-date">${escapeHTML(u.lastActivity || '')}</span>
+        <button class="btn btn-secondary pj-register" data-dir="${escapeHTML(u.dir)}" data-name="${escapeHTML(u.name)}">${t('登记')}</button>
+      </div>`).join('')}</div>
+    </div>` : '';
+
+  container.innerHTML = `
+    <div class="pj-toolbar">
+      <div class="pj-filters">
+        <button class="btn btn-secondary pj-filter ${filter === 'all' ? 'active' : ''}" data-filter="all">${t('全部')} (${counts.all})</button>
+        <button class="btn btn-secondary pj-filter ${filter === 'active' ? 'active' : ''}" data-filter="active">🟢 ${t('进行中')} (${counts.active})</button>
+        <button class="btn btn-secondary pj-filter ${filter === 'stale' ? 'active' : ''}" data-filter="stale">💤 ${t('休眠')} (${counts.stale})</button>
+        <button class="btn btn-secondary pj-filter ${filter === 'error' ? 'active' : ''}" data-filter="error">⚠ ${t('缺状态')} (${counts.error})</button>
+      </div>
+      <div class="pj-toolbar-right">
+        <input type="search" id="pjSearch" class="task-search-input pj-search" placeholder="${t('搜索项目 / 下一步…')}" value="${escapeHTML(projectsState.query || '')}">
+        <button class="btn btn-secondary" id="btnProjectsRefresh">🔄 ${t('刷新')}</button>
+      </div>
+    </div>
+    ${bodyHtml || `<div class="empty-hint">${t('暂无项目')}</div>`}
+    ${unregHtml}`;
+  container.querySelectorAll('.pj-filter').forEach((b) => {
+    b.onclick = () => { projectsState.filter = b.dataset.filter; renderProjectsView(); };
+  });
+  const searchEl = container.querySelector('#pjSearch');
+  if (searchEl) {
+    searchEl.oninput = () => {
+      projectsState.query = searchEl.value;
+      const pos = searchEl.selectionStart;
+      renderProjectsView();
+      const next = $('#pjSearch');
+      if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch (e) {} }
+    };
+  }
+  const refreshBtn = container.querySelector('#btnProjectsRefresh');
+  if (refreshBtn) refreshBtn.onclick = async () => { await loadProjectsList(true); updateProjectBadge(projectsState.list); renderProjectsView(); };
+  container.querySelectorAll('.pj-register').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const item = (projectsState.unregistered || []).find((u) => u.dir === btn.dataset.dir && u.name === btn.dataset.name);
+      if (item) registerProject(item, btn);
+    };
+  });
+  container.querySelectorAll('.pj-card, .pj-row').forEach((card) => {
+    card.onclick = (e) => {
+      if (e.target.closest('details')) return;
+      const p = (projectsState.list || []).find((x) => x.path === card.dataset.pjPath);
+      if (p) openNote({ path: p.path, title: `${p.name} 状态` });
+    };
+  });
+}
+
+function updateProjectBadge(list) {
+  const badge = $('#sidebarProjectBadge');
+  if (!badge || !Array.isArray(list)) return;
+  const active = list.filter((p) => !p.error && (!p.stale || !!p.codeFresh)).length;
+  badge.textContent = active;
+  badge.hidden = !active;
+}
+
+// ==========================================================================
+// VIEW: 📚 COURSE PROGRESS (学习进度：逐条勾选，写回 Markdown)
+// 数据源：01_AREAS/projects/active/*/*.md 里 frontmatter 带 type: course-progress 的文件
+// ==========================================================================
+const coursesState = { list: null, loading: false, hideDone: false };
+
+async function loadCourses(force = false) {
+  if (coursesState.list && !force) return coursesState.list;
+  coursesState.loading = true;
+  try {
+    const r = await fetch('/api/course-progress');
+    const d = await r.json();
+    coursesState.list = Array.isArray(d.courses) ? d.courses : [];
+  } catch (e) {
+    coursesState.list = [];
+    showToast(`${t('学习进度加载失败')}: ${e.message || e}`);
+  } finally {
+    coursesState.loading = false;
+  }
+  updateCourseBadge(coursesState.list);
+  return coursesState.list;
+}
+
+function updateCourseBadge(list) {
+  const badge = $('#sidebarCourseBadge');
+  if (!badge || !Array.isArray(list)) return;
+  const remaining = list.reduce((sum, c) => sum + Math.max(0, (c.total || 0) - (c.done || 0)), 0);
+  badge.textContent = remaining;
+  badge.hidden = !remaining;
+}
+
+function coursePct(done, total) {
+  return total > 0 ? Math.round((done * 100) / total) : 0;
+}
+
+function renderCoursesView() {
+  const container = $('#coursesContainer');
+  if (!container) return;
+  if (coursesState.loading || !coursesState.list) {
+    container.innerHTML = `<div class="empty-hint">${t('加载中…')}</div>`;
+    loadCourses().then(() => { if (state.mainView === 'courses') renderCoursesView(); });
+    return;
+  }
+  const list = coursesState.list;
+  if (!list.length) {
+    container.innerHTML = `<div class="empty-hint">${t('还没有课程进度文件。在 01_AREAS/projects/active/<项目>/ 里放一份 frontmatter 为 type: course-progress 的 Markdown，用 - [ ] 列条目即可。')}</div>`;
+    return;
+  }
+  const totalAll = list.reduce((s, c) => s + (c.total || 0), 0);
+  const doneAll = list.reduce((s, c) => s + (c.done || 0), 0);
+  const hideDone = coursesState.hideDone;
+
+  const courseHtml = list.map((c) => {
+    const pct = coursePct(c.done, c.total);
+    const modules = (c.modules || []).map((m) => {
+      const items = hideDone ? m.items.filter((it) => !it.done) : m.items;
+      if (!items.length) return '';
+      const mpct = coursePct(m.done, m.total);
+      const full = m.total > 0 && m.done === m.total;
+      return `<div class="course-module${full ? ' is-full' : ''}">
+        <div class="course-module-head">
+          <span class="course-module-title">${escapeHTML(m.title)}${full ? ' ✓' : ''}</span>
+          <span class="course-module-count">${m.done}/${m.total}</span>
+        </div>
+        <div class="course-module-bar"><i style="width:${mpct}%"></i></div>
+        <div class="course-items">
+          ${items.map((it) => `<div class="course-item${it.done ? ' is-done' : ''}">
+            <input type="checkbox" class="course-check" data-path="${escapeHTML(c.path)}" data-line="${it.line}" ${it.done ? 'checked' : ''}>
+            <span class="course-item-text">${escapeHTML(it.text)}</span>
+            ${it.link ? `<a class="course-item-link" href="${escapeHTML(it.link)}" target="_blank" rel="noopener noreferrer" title="${t('打开课程')}">↗</a>` : ''}
+          </div>`).join('')}
+        </div>
+      </div>`;
+    }).join('');
+    return `<section class="course-card">
+      <header class="course-head">
+        <div class="course-head-main">
+          <div class="course-title">${escapeHTML(c.title || c.path)}</div>
+          <div class="course-sub">${escapeHTML(c.project || '')}${c.updated ? ` · ${t('更新')} ${escapeHTML(c.updated)}` : ''}</div>
+        </div>
+        <div class="course-score"><strong>${c.done}</strong><span>/${c.total}</span><em>${pct}%</em></div>
+      </header>
+      <div class="course-bar"><i style="width:${pct}%"></i></div>
+      <div class="course-modules">${modules || `<div class="empty-hint">${t('全部完成 🎉')}</div>`}</div>
+      <footer class="course-foot">
+        <span class="course-foot-hint">${t('勾选即时写回 Markdown（只改该行的 [ ] / [x]）')}</span>
+        <button class="btn btn-secondary course-open" data-open-note="${escapeHTML(c.path)}">${t('打开 Markdown')}</button>
+      </footer>
+    </section>`;
+  }).join('');
+
+  container.innerHTML = `
+    <div class="course-toolbar">
+      <div class="course-summary">
+        <span class="course-summary-main">${doneAll} / ${totalAll}</span>
+        <span class="course-summary-sub">${t('已完成')} · ${coursePct(doneAll, totalAll)}%</span>
+        <div class="course-bar course-bar-lg"><i style="width:${coursePct(doneAll, totalAll)}%"></i></div>
+      </div>
+      <div class="course-actions">
+        <label class="course-hide-done"><input type="checkbox" id="courseHideDone" ${hideDone ? 'checked' : ''}> ${t('只看未完成')}</label>
+        <button class="btn btn-secondary" id="btnCoursesRefresh">🔄 ${t('刷新')}</button>
+      </div>
+    </div>
+    ${courseHtml}`;
+
+  const hideEl = container.querySelector('#courseHideDone');
+  if (hideEl) hideEl.onchange = () => { coursesState.hideDone = hideEl.checked; renderCoursesView(); };
+  const refreshEl = container.querySelector('#btnCoursesRefresh');
+  if (refreshEl) refreshEl.onclick = async () => { await loadCourses(true); renderCoursesView(); };
+  container.querySelectorAll('.course-open').forEach((b) => {
+    b.onclick = () => {
+      const p = b.dataset.openNote;
+      const course = (coursesState.list || []).find((c) => c.path === p);
+      openNote({ path: p, title: course?.title || '课程进度' });
+    };
+  });
+  // 点条目文字也能勾选（链接单独处理，避免误触发）
+  container.querySelectorAll('.course-item-text').forEach((sp) => {
+    sp.onclick = () => { sp.parentElement.querySelector('.course-check')?.click(); };
+  });
+  container.querySelectorAll('.course-check').forEach((cb) => {
+    cb.onchange = async () => {
+      const path = cb.dataset.path;
+      const line = Number(cb.dataset.line);
+      const done = cb.checked;
+      cb.disabled = true;
+      try {
+        const r = await fetch('/api/course-progress/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, line, done }),
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+        const idx = (coursesState.list || []).findIndex((c) => c.path === path);
+        if (idx >= 0 && d.course) coursesState.list[idx] = d.course;
+        updateCourseBadge(coursesState.list);
+        renderCoursesView();
+        showToast(done ? t('✓ 已勾选') : t('已取消勾选'));
+      } catch (e) {
+        cb.checked = !done;
+        cb.disabled = false;
+        showToast(`${t('保存失败')}: ${e.message || e}`);
+      }
+    };
+  });
 }
 
 // ==========================================================================
@@ -1512,6 +2359,7 @@ function renderTasksView() {
     </div>
     ${statsHtml}
     ${addCardHtml}
+    ${upcomingScheduleHtml(14)}
     ${toolbarHtml}
     <div id="tasksListContainer">${taskListHtml}</div>
   `;
@@ -1560,6 +2408,17 @@ function renderTasksView() {
     };
   });
 
+  // 近期日程 → 打开日历
+  const gotoCalFromTasks = $('#gotoCalendarFromTasks');
+  if (gotoCalFromTasks) {
+    gotoCalFromTasks.onclick = (e) => {
+      e.preventDefault();
+      const from = currentLoc();
+      switchMainView('calendar');
+      recordNav(from);
+    };
+  }
+
   // Stat Card click to filter
   $$('.stat-card').forEach((card) => {
     card.onclick = () => {
@@ -1596,6 +2455,436 @@ function renderTasksView() {
 
   // Bind task row checkboxes & edit buttons
   bindTaskEvents($('#tasksListContainer'));
+}
+
+// ==========================================================================
+// VIEW: 🗓 CALENDAR（外部日程视图，只读）
+// 数据来自 /api/calendar（服务端缓存 + 可选的外部同步命令）。
+// 前端不关心数据源是谁，只渲染 { title, date, time, endDate, type }。
+// ==========================================================================
+const CAL_TYPE_LABELS = {
+  '0check': '检查', '0检查': '检查',
+  '1case': '案件', '2sample': '抽样', '3action': '处置',
+  '4help': '协查', '5file': '文件', '6company': '企业',
+  '7complaint': '投诉', '8wlearn': '培训', '9info': '信息',
+  other: '其他', event: '日程'
+};
+
+function calTypeLabel(type) {
+  const key = String(type || '').trim();
+  if (!key) return t('日程');
+  return CAL_TYPE_LABELS[key] ? t(CAL_TYPE_LABELS[key]) : key;
+}
+
+function calMonthOf(dateStr) {
+  return String(dateStr || today()).slice(0, 7);
+}
+
+function calShiftMonth(month, delta) {
+  const [year, mon] = String(month || calMonthOf(today())).split('-').map(Number);
+  const d = new Date(year, (mon - 1) + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function calMonthRange(month) {
+  const [year, mon] = String(month).split('-').map(Number);
+  const first = new Date(year, mon - 1, 1);
+  const last = new Date(year, mon, 0);
+  // 网格从周一开始，向前/后补齐整周
+  const gridStart = new Date(first);
+  const offset = (first.getDay() + 6) % 7;
+  gridStart.setDate(first.getDate() - offset);
+  const gridEnd = new Date(last);
+  const tail = (7 - ((last.getDay() + 6) % 7) - 1) % 7;
+  gridEnd.setDate(last.getDate() + tail);
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return { gridStart: fmt(gridStart), gridEnd: fmt(gridEnd) };
+}
+
+function calEventCoversDate(event, dateStr) {
+  const last = event.endDate && event.endDate > event.date ? event.endDate : event.date;
+  return event.date <= dateStr && dateStr <= last;
+}
+
+function calEventsOn(dateStr) {
+  return (state.cal.events || [])
+    .filter((event) => calEventCoversDate(event, dateStr))
+    .sort((a, b) => {
+      if (a.allDay !== b.allDay) return a.allDay ? -1 : 1;
+      return String(a.time || '').localeCompare(String(b.time || ''));
+    });
+}
+
+function calEventTimeLabel(event) {
+  if (event.allDay) return t('全天');
+  return event.endTime && event.endTime !== event.time ? `${event.time}–${event.endTime}` : event.time;
+}
+
+// force：忽略内存缓存重新请求；wait：让服务端先访问数据源再返回（页面打开时用）
+async function loadCalendar(forceOrOpts = false) {
+  const opts = typeof forceOrOpts === 'object' && forceOrOpts !== null ? forceOrOpts : { force: Boolean(forceOrOpts) };
+  const force = Boolean(opts.force);
+  const wait = Boolean(opts.wait);
+  // 已有请求在飞：非强制直接复用；强制则等它结束再发一次（避免「打开日历」被上一轮缓存请求吞掉）
+  if (state.cal.loading) {
+    if (!force) return;
+    try { await state.cal.inflight; } catch { /* 上一轮失败不影响这一轮 */ }
+  }
+  const month = state.cal.month || calMonthOf(today());
+  state.cal.month = month;
+  if (!state.cal.selected) state.cal.selected = today();
+  if (state.cal.loaded && !force) return;
+  state.cal.loading = true;
+  if (state.mainView === 'calendar') renderCalendarView(); // 先把「读取中」画出来
+  const { gridStart, gridEnd } = calMonthRange(month);
+  state.cal.inflight = (async () => {
+    try {
+      const data = await api(`/api/calendar?from=${gridStart}&to=${gridEnd}${wait ? '&wait=1' : ''}`);
+      state.cal.events = data.events || [];
+      state.cal.syncedAt = data.syncedAt || '';
+      state.cal.source = data.source || '';
+      state.cal.syncEnabled = Boolean(data.syncEnabled);
+      state.cal.refreshing = Boolean(data.refreshing);
+      state.cal.error = data.lastError || '';
+      state.cal.loaded = true;
+      state.cal.fetchedAt = Date.now();
+    } catch (e) {
+      state.cal.error = e.message || String(e);
+    } finally {
+      state.cal.loading = false;
+    }
+  })();
+  await state.cal.inflight;
+  // 服务端在后台刷新缓存：稍后再拉一次（只重试一轮，失败不打扰用户）
+  if (state.cal.refreshing) {
+    state.cal.refreshing = false;
+    setTimeout(() => {
+      state.cal.loaded = false;
+      loadCalendar(true).then(() => {
+        if (state.mainView === 'calendar') renderCalendarView();
+        if (state.mainView === 'daily' && state.dailyNote) renderDaily(state.dailyNote);
+      });
+    }, 4000);
+  }
+}
+
+async function syncCalendar() {
+  if (state.cal.syncing) return;
+  state.cal.syncing = true;
+  renderCalendarView();
+  try {
+    const r = await fetch('/api/calendar/sync', { method: 'POST' });
+    const data = await r.json();
+    if (!r.ok || data.ok === false) throw new Error(data.error || t('同步失败'));
+    state.cal.loaded = false;
+    await loadCalendar(true);
+    await loadWeekAgenda();
+    showToast(t('日程已同步：{n} 条', { n: data.count ?? (state.cal.events || []).length }));
+  } catch (e) {
+    state.cal.error = e.message;
+    showToast(e.message);
+  } finally {
+    state.cal.syncing = false;
+    if (state.mainView === 'calendar') renderCalendarView();
+  }
+}
+
+function renderCalendarEventRow(event, compact = false) {
+  return `
+    <div class="cal-agenda-row" data-type="${escapeHTML(event.type || '')}">
+      <span class="cal-agenda-time">${escapeHTML(calEventTimeLabel(event))}</span>
+      <span class="cal-agenda-body">
+        <span class="cal-agenda-title">${escapeHTML(event.title)}</span>
+        ${compact ? '' : `<span class="cal-type-badge">${escapeHTML(calTypeLabel(event.type))}</span>`}
+      </span>
+    </div>
+  `;
+}
+
+// ---- 未来一周：独立于当前浏览月份，固定「今天 → 今天+6」 ----
+async function loadWeekAgenda() {
+  const from = today();
+  const to = shiftDate(from, 6);
+  try {
+    const data = await api(`/api/calendar?from=${from}&to=${to}`);
+    state.cal.week = Array.isArray(data.events) ? data.events : [];
+    state.cal.weekFrom = from;
+  } catch {
+    state.cal.week = [];
+  }
+}
+
+function calWeekdayLabel(dateStr) {
+  const parts = String(dateStr).split('-').map(Number);
+  const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  return names[new Date(parts[0], parts[1] - 1, parts[2]).getDay()];
+}
+
+function calWeekPanelHtml() {
+  const week = calWeekWindow();
+  return `
+    <section class="cal-week-panel">
+      <div class="cal-week-head">
+        <span class="cal-week-title-main">📆 ${t('未来一周')}</span>
+        <span class="badge">${t('{n} 项', { n: week.length })}</span>
+      </div>
+      ${calWeekListHtml(week)}
+    </section>
+  `;
+}
+
+// 今天 → 今天+6 与已加载事件求交
+function calWeekWindow() {
+  const from = state.cal.weekFrom || today();
+  const to = shiftDate(from, 6);
+  return (state.cal.week || []).filter((event) => {
+    const last = event.endDate && event.endDate > event.date ? event.endDate : event.date;
+    return last >= from && event.date <= to;
+  });
+}
+
+// 只输出「进行中 + 7 天」列表，供日历侧栏与日记页共用
+function calWeekListHtml(week) {
+  const from = state.cal.weekFrom || today();
+  const ongoing = (week || []).filter((event) => event.date < from);
+  const byDay = new Map();
+  for (const event of week || []) {
+    if (event.date < from) continue;
+    if (!byDay.has(event.date)) byDay.set(event.date, []);
+    byDay.get(event.date).push(event);
+  }
+  const days = Array.from({ length: 7 }, (_, i) => shiftDate(from, i));
+  const row = (event) => `
+    <div class="cal-week-row" data-type="${escapeHTML(event.type || '')}">
+      <span class="cal-week-time">${escapeHTML(event.allDay ? t('全天') : event.time)}</span>
+      <span class="cal-week-title">${escapeHTML(event.title)}</span>
+      ${event.endDate && event.endDate > event.date ? `<span class="cal-week-span">→ ${escapeHTML(event.endDate.slice(5))}</span>` : ''}
+    </div>`;
+  return `
+      ${ongoing.length ? `
+        <div class="cal-week-group">
+          <div class="cal-week-day-label is-ongoing">${t('进行中')}</div>
+          ${ongoing.map(row).join('')}
+        </div>` : ''}
+      <div class="cal-week-days">
+        ${days.map((day) => {
+          const events = (byDay.get(day) || []).sort((a, b) => (a.allDay === b.allDay ? String(a.time || '').localeCompare(String(b.time || '')) : (a.allDay ? -1 : 1)));
+          const isToday = day === today();
+          // 今天的事项若已在「进行中」里列出，就不再重复显示「无安排」
+          const emptyHtml = (!events.length && isToday && ongoing.length)
+            ? `<div class="cal-week-empty">${t('见上方进行中')}</div>`
+            : `<div class="cal-week-empty">${t('无安排')}</div>`;
+          return `
+            <div class="cal-week-group ${isToday ? 'is-today' : ''}">
+              <div class="cal-week-day-label">${day.slice(5)} <em>${calWeekdayLabel(day)}</em>${isToday ? ` <span class="cal-week-today-tag">${t('今天')}</span>` : ''}</div>
+              ${events.length ? events.map(row).join('') : emptyHtml}
+            </div>`;
+        }).join('')}
+      </div>
+  `;
+}
+
+// 日记页：未来一周（纯列表，不折叠）
+function dailyWeekWidgetHtml() {
+  if (!state.cal.weekFrom) return '';
+  const from = state.cal.weekFrom || today();
+  const week = calWeekWindow();
+  const sorted = [...week].sort((a, b) => (a.date === b.date
+    ? String(a.time || '').localeCompare(String(b.time || ''))
+    : a.date.localeCompare(b.date)));
+  const rows = sorted.length
+    ? sorted.map((event) => `
+        <li class="daily-list-row">
+          <span class="daily-list-date">${escapeHTML(event.date.slice(5))} ${escapeHTML(calWeekdayLabel(event.date))}</span>
+          <span class="daily-list-time">${escapeHTML(event.allDay ? t('全天') : (event.time || ''))}</span>
+          <span class="daily-list-text">${escapeHTML(event.title)}${event.date < from ? ` <em class="daily-list-tag">${t('进行中')}</em>` : ''}</span>
+        </li>`).join('')
+    : `<li class="daily-list-row is-empty">${t('未来一周没有日程')}</li>`;
+  return `
+    <section class="daily-list-card">
+      <div class="daily-list-head">
+        <span class="daily-list-title">📆 ${t('未来一周')}</span>
+        <span class="badge badge-draft" style="font-size:10px">${t('{n} 项', { n: week.length })}</span>
+        <a href="javascript:void(0)" class="goto-tasks-link daily-list-link" id="gotoCalendarFromDailyWeek">${t('打开日历 ➔')}</a>
+      </div>
+      <ul class="daily-list">${rows}</ul>
+    </section>
+  `;
+}
+
+function renderCalendarView() {
+  const container = $('#calendarContainer');
+  if (!container) return;
+  const month = state.cal.month || calMonthOf(today());
+  state.cal.month = month;
+  const selected = state.cal.selected || today();
+  const { gridStart, gridEnd } = calMonthRange(month);
+  const [year, mon] = month.split('-').map(Number);
+
+  $('#crumbSection').textContent = t('工作日历');
+  $('#crumbTarget').textContent = `${year}${t('年')}${mon}${t('月')}`;
+
+  const weekdays = [t('一'), t('二'), t('三'), t('四'), t('五'), t('六'), t('日')];
+  const cells = [];
+  let cursor = gridStart;
+  while (cursor <= gridEnd) {
+    const dateStr = cursor;
+    const dayEvents = calEventsOn(dateStr);
+    const inMonth = dateStr.slice(0, 7) === month;
+    const isToday = dateStr === today();
+    const isSelected = dateStr === selected;
+    cells.push(`
+      <button class="cal-cell ${inMonth ? '' : 'is-out'} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}" data-cal-day="${dateStr}">
+        <span class="cal-cell-num">${Number(dateStr.slice(8, 10))}</span>
+        <span class="cal-cell-events">
+          ${dayEvents.slice(0, 3).map((event) => `<span class="cal-chip" data-type="${escapeHTML(event.type || '')}" title="${escapeHTML(event.title)}">${event.allDay ? '' : `<em>${escapeHTML(event.time)}</em>`}${escapeHTML(event.title)}</span>`).join('')}
+          ${dayEvents.length > 3 ? `<span class="cal-chip-more">+${dayEvents.length - 3}</span>` : ''}
+        </span>
+      </button>
+    `);
+    cursor = shiftDate(cursor, 1);
+  }
+
+  const selectedEvents = calEventsOn(selected);
+  const syncLabel = state.cal.syncing
+    ? t('同步中…')
+    : t('🔄 同步');
+
+  container.innerHTML = `
+    <div class="tasks-header">
+      <div class="tasks-header-top">
+        <div class="tasks-title-wrap">
+          <div class="eyebrow">SCHEDULE</div>
+          <h1>${t('工作日历')}</h1>
+        </div>
+        <div class="cal-head-actions">
+          <span class="tasks-source-tag">${t('数据源: {s}', { s: escapeHTML(state.cal.source || t('本地缓存')) })}</span>
+          <button class="btn btn-secondary" id="btnCalSync" ${state.cal.syncEnabled ? '' : 'disabled title="' + escapeHTML(t('未配置同步命令')) + '"'}>${syncLabel}</button>
+        </div>
+      </div>
+      <div class="cal-sub-line">
+        <span>${state.cal.syncedAt ? t('上次同步: {s}', { s: escapeHTML(new Date(state.cal.syncedAt).toLocaleString()) }) : t('尚未同步')}</span>
+        ${state.cal.loading ? `<span class="cal-refreshing">${t('正在读取数据源…')}</span>` : ''}
+        ${!state.cal.loading && state.cal.refreshing ? `<span class="cal-refreshing">${t('后台刷新中…')}</span>` : ''}
+        ${state.cal.error ? `<span class="cal-error" title="${escapeHTML(state.cal.error)}">${t('同步出错')}</span>` : ''}
+      </div>
+    </div>
+
+    <div class="cal-shell">
+      <section class="cal-month-panel">
+        <div class="cal-month-bar">
+          <button class="date-nav-btn" id="btnCalPrev">‹</button>
+          <div class="cal-month-title">${year}${t('年')}${mon}${t('月')}</div>
+          <button class="date-nav-btn" id="btnCalNext">›</button>
+          <button class="date-nav-btn" id="btnCalToday">${t('回到今天')}</button>
+        </div>
+        <div class="cal-weekdays">${weekdays.map((w) => `<span>${w}</span>`).join('')}</div>
+        <div class="cal-grid">${cells.join('')}</div>
+      </section>
+
+      <aside class="cal-side-col">
+        <section class="cal-agenda-panel">
+          <div class="cal-agenda-head">
+            <div class="cal-agenda-date">${escapeHTML(selected)}</div>
+            <span class="badge">${t('{n} 项', { n: selectedEvents.length })}</span>
+          </div>
+          <div class="cal-agenda-list">
+            ${selectedEvents.length ? selectedEvents.map((event) => renderCalendarEventRow(event)).join('') : `<div class="cal-agenda-empty">${t('这一天没有日程')}</div>`}
+          </div>
+        </section>
+        ${calWeekPanelHtml()}
+      </aside>
+    </div>
+  `;
+
+  $('#btnCalPrev').onclick = () => {
+    state.cal.month = calShiftMonth(month, -1);
+    state.cal.loaded = false;
+    loadCalendar().then(() => { if (state.mainView === 'calendar') renderCalendarView(); });
+  };
+  $('#btnCalNext').onclick = () => {
+    state.cal.month = calShiftMonth(month, 1);
+    state.cal.loaded = false;
+    loadCalendar().then(() => { if (state.mainView === 'calendar') renderCalendarView(); });
+  };
+  const todayBtn = $('#btnCalToday');
+  if (todayBtn) todayBtn.onclick = () => {
+    state.cal.month = calMonthOf(today());
+    state.cal.selected = today();
+    state.cal.loaded = false;
+    loadCalendar().then(() => { if (state.mainView === 'calendar') renderCalendarView(); });
+  };
+  const syncBtn = $('#btnCalSync');
+  if (syncBtn) syncBtn.onclick = () => syncCalendar();
+
+  $$('#calendarContainer .cal-cell').forEach((cell) => {
+    cell.onclick = () => {
+      state.cal.selected = cell.dataset.calDay;
+      const cellMonth = String(cell.dataset.calDay).slice(0, 7);
+      if (cellMonth !== state.cal.month) {
+        state.cal.month = cellMonth;
+        state.cal.loaded = false;
+        loadCalendar().then(() => { if (state.mainView === 'calendar') renderCalendarView(); });
+        return;
+      }
+      renderCalendarView();
+    };
+  });
+}
+
+// 日记页：当天日程（纯列表，不折叠）
+function dailyScheduleWidgetHtml(dateStr) {
+  if (!state.cal.loaded) return '';
+  const events = calEventsOn(dateStr);
+  const rows = events.length
+    ? events.map((event) => `
+        <li class="daily-list-row">
+          <span class="daily-list-time">${escapeHTML(event.allDay ? t('全天') : (event.time || ''))}</span>
+          <span class="daily-list-text">${escapeHTML(event.title)}</span>
+        </li>`).join('')
+    : `<li class="daily-list-row is-empty">${t('当天没有日程')}</li>`;
+  return `
+    <section class="daily-list-card">
+      <div class="daily-list-head">
+        <span class="daily-list-title">🗓 ${t('当日日程')}</span>
+        <span class="badge badge-draft" style="font-size:10px">${t('{n} 项', { n: events.length })}</span>
+        <a href="javascript:void(0)" class="goto-tasks-link daily-list-link" id="gotoCalendarFromDaily">${t('打开日历 ➔')}</a>
+      </div>
+      <ul class="daily-list" id="dailyScheduleList">${rows}</ul>
+    </section>
+  `;
+}
+
+// 待办页：近期日程条（默认未来 14 天）
+function upcomingScheduleHtml(days = 14) {
+  if (!state.cal.loaded) return '';
+  const from = today();
+  const to = shiftDate(from, days);
+  const items = (state.cal.events || [])
+    .filter((event) => {
+      const last = event.endDate && event.endDate > event.date ? event.endDate : event.date;
+      return last >= from && event.date <= to;
+    })
+    .sort((a, b) => (a.date === b.date ? String(a.time || '').localeCompare(String(b.time || '')) : a.date.localeCompare(b.date)));
+  if (!items.length) return '';
+  return `
+    <div class="task-add-card cal-upcoming-card">
+      <div class="cal-upcoming-head">
+        <span class="cal-upcoming-title">🗓 ${t('近期日程')} <em>${t('未来 {n} 天', { n: days })}</em></span>
+        <a href="javascript:void(0)" class="goto-tasks-link" id="gotoCalendarFromTasks">${t('打开日历 ➔')}</a>
+      </div>
+      <div class="cal-upcoming-list">
+        ${items.slice(0, 8).map((event) => `
+          <div class="cal-upcoming-row">
+            <span class="cal-upcoming-date">${escapeHTML(event.date.slice(5))}</span>
+            <span class="cal-upcoming-time">${escapeHTML(event.allDay ? '' : event.time)}</span>
+            <span class="cal-upcoming-text">${escapeHTML(event.title)}</span>
+          </div>
+        `).join('')}
+        ${items.length > 8 ? `<div class="cal-upcoming-more">${t('还有 {n} 项…', { n: items.length - 8 })}</div>` : ''}
+      </div>
+    </div>
+  `;
 }
 
 // ==========================================================================
@@ -1787,6 +3076,247 @@ function applyCandidateStatus(content, index, status) {
   return lines.join('\n');
 }
 
+// 日记正文渲染前会裁掉「今日待办」等块，页面上的 data-md-task 序号对的是裁剪后的文本。
+// 写回必须按「第 n 次出现的同一行」对回原文，避免勾到别的任务。
+function mapDisplayTaskToSource(sourceContent, displayContent, displayIndex) {
+  const src = mapMdTaskLines(sourceContent);
+  const disp = mapMdTaskLines(displayContent);
+  const lineNo = disp.hits[displayIndex];
+  if (lineNo == null) return -1;
+  const target = disp.lines[lineNo];
+  let nth = 0;
+  for (let i = 0; i <= displayIndex; i++) {
+    if (disp.lines[disp.hits[i]] === target) nth++;
+  }
+  let seen = 0;
+  for (let i = 0; i < src.hits.length; i++) {
+    if (src.lines[src.hits[i]] === target) {
+      seen++;
+      if (seen === nth) return i;
+    }
+  }
+  return -1;
+}
+
+function ensureCandidateViewState() {
+  if (!state.candidates || typeof state.candidates !== 'object') {
+    state.candidates = { status: 'all', page: 1, pageSize: 20 };
+  }
+  if (!state.candidates.pageSize) state.candidates.pageSize = 20;
+  if (!state.candidates.page || state.candidates.page < 1) state.candidates.page = 1;
+  if (!state.candidates.status) state.candidates.status = 'all';
+  return state.candidates;
+}
+
+function extractCandidateUrls(rawLine) {
+  const text = String(rawLine || '').replace(/^[-*] \[[ xX\\\/\-]\] /, '');
+  const found = [];
+  const seen = new Set();
+  const re = /https?:\/\/[^\s｜|＋]+/gi;
+  let m;
+  while ((m = re.exec(text))) {
+    let url = m[0];
+    // 去掉句末标点；右括号只剥未配对的尾括号
+    url = url.replace(/[，。；：、,.!?;:]+$/g, '');
+    while (url.length && ')]}'.includes(url[url.length - 1])) {
+      const last = url[url.length - 1];
+      if (last === ')') {
+        const open = (url.match(/\(/g) || []).length;
+        const close = (url.match(/\)/g) || []).length;
+        if (close > open) { url = url.slice(0, -1); continue; }
+      } else if (last === ']') {
+        const open = (url.match(/\[/g) || []).length;
+        const close = (url.match(/\]/g) || []).length;
+        if (close > open) { url = url.slice(0, -1); continue; }
+      } else {
+        // 尾部花括号通常不属于 URL
+        url = url.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      if (seen.has(parsed.href)) continue;
+      seen.add(parsed.href);
+      found.push(parsed.href);
+    } catch {
+      // ignore invalid URL fragment
+    }
+  }
+  return found;
+}
+
+function cleanCandidateLegacyTags(titleEl) {
+  if (!titleEl) return;
+  const walk = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const next = node.nodeValue.replace(CANDIDATE_LEGACY_TAG_RE, '');
+      if (next !== node.nodeValue) node.nodeValue = next;
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      Array.from(node.childNodes).forEach(walk);
+    }
+  };
+  walk(titleEl);
+  titleEl.normalize();
+}
+
+function appendCandidateSourceLinks(wrap, rawLine) {
+  if (!wrap) return;
+  wrap.querySelector('.md-task-source-links')?.remove();
+  // 标题里已有 Markdown 链接时，不再重复追加「原文」入口
+  if (wrap.querySelector('.task-title-text a[href^="http"]')) return;
+  const urls = extractCandidateUrls(rawLine);
+  if (!urls.length) return;
+  const box = document.createElement('span');
+  box.className = 'md-task-source-links';
+  urls.forEach((url, i) => {
+    const a = document.createElement('a');
+    a.className = 'md-task-source-link';
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    if (urls.length === 1) {
+      a.textContent = t('原文');
+      a.setAttribute('aria-label', t('打开原文（新窗口）'));
+    } else {
+      a.textContent = t('原文 {n}', { n: i + 1 });
+      a.setAttribute('aria-label', t('打开原文 {n}（新窗口）', { n: i + 1 }));
+    }
+    box.appendChild(a);
+  });
+  const chips = wrap.querySelector('.md-task-chips');
+  if (chips) wrap.insertBefore(box, chips);
+  else wrap.appendChild(box);
+}
+
+function countCandidateStatuses(rows) {
+  const counts = { all: rows.length, pending: 0, done: 0, cancelled: 0, waiting: 0 };
+  rows.forEach((row) => {
+    const status = row.dataset.mdStatus || 'pending';
+    if (counts[status] != null) counts[status] += 1;
+  });
+  return counts;
+}
+
+function syncCandidateSectionVisibility(container) {
+  if (!container) return;
+  const headings = Array.from(container.querySelectorAll('h2'));
+  headings.forEach((h2) => {
+    let hasTask = false;
+    let hasVisible = false;
+    let el = h2.nextElementSibling;
+    while (el && el.tagName !== 'H2') {
+      if (el.classList?.contains('md-task-row')) {
+        hasTask = true;
+        if (!el.hidden) hasVisible = true;
+      } else {
+        el.querySelectorAll?.('.md-task-row').forEach((row) => {
+          hasTask = true;
+          if (!row.hidden) hasVisible = true;
+        });
+      }
+      el = el.nextElementSibling;
+    }
+    // 无候选任务的固定章节（如「使用说明」）始终显示
+    h2.hidden = hasTask && !hasVisible;
+  });
+}
+
+function renderCandidateToolbar(container, view) {
+  const toolbar = document.getElementById('candidateToolbar');
+  if (!toolbar || !container) return;
+  const {
+    counts,
+    filteredCount,
+    page,
+    totalPages,
+    start,
+    end,
+    status
+  } = view;
+  const filterTabs = [
+    { id: 'all', label: t('全部'), count: counts.all },
+    ...CANDIDATE_STATUSES.map((s) => ({ id: s.id, label: t(s.label), count: counts[s.id] || 0 }))
+  ];
+  const summary = filteredCount
+    ? t('共 {n} 条，显示 {a}–{b}', { n: filteredCount, a: start, b: end })
+    : t('当前状态下没有候选帖子');
+  const pageLabel = filteredCount ? t('第 {x} / {y} 页', { x: page, y: totalPages }) : '';
+  toolbar.innerHTML = `
+    <div class="candidate-filter-tabs">
+      ${filterTabs.map((tab) => `
+        <button type="button" class="candidate-filter-btn ${tab.id === status ? 'active' : ''}"
+          data-candidate-filter="${tab.id}" aria-pressed="${tab.id === status ? 'true' : 'false'}">
+          ${escapeHTML(tab.label)}（${tab.count}）
+        </button>`).join('')}
+    </div>
+    <div class="candidate-toolbar-meta">
+      <div class="candidate-result-summary" role="status" aria-live="polite">${escapeHTML(summary)}</div>
+      <nav class="candidate-pagination" aria-label="${escapeHTML(t('候选帖子分页'))}">
+        <button type="button" class="candidate-page-btn" data-candidate-page="prev" ${page <= 1 || !filteredCount ? 'disabled' : ''}>${escapeHTML(t('上一页'))}</button>
+        <span class="candidate-page-label">${escapeHTML(pageLabel)}</span>
+        <button type="button" class="candidate-page-btn" data-candidate-page="next" ${page >= totalPages || !filteredCount ? 'disabled' : ''}>${escapeHTML(t('下一页'))}</button>
+      </nav>
+    </div>
+    ${filteredCount ? '' : `<div class="candidate-empty">${escapeHTML(t('当前状态下没有候选帖子'))}</div>`}
+  `;
+  toolbar.querySelectorAll('[data-candidate-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      const next = btn.dataset.candidateFilter || 'all';
+      const st = ensureCandidateViewState();
+      if (st.status === next) return;
+      st.status = next;
+      st.page = 1;
+      applyCandidateView(container);
+    };
+  });
+  toolbar.querySelectorAll('[data-candidate-page]').forEach((btn) => {
+    btn.onclick = () => {
+      if (btn.disabled) return;
+      const st = ensureCandidateViewState();
+      if (btn.dataset.candidatePage === 'prev') st.page = Math.max(1, st.page - 1);
+      if (btn.dataset.candidatePage === 'next') st.page = st.page + 1;
+      applyCandidateView(container);
+    };
+  });
+}
+
+function applyCandidateView(container) {
+  if (!container) return;
+  const st = ensureCandidateViewState();
+  const rows = Array.from(container.querySelectorAll('.md-task-row'));
+  const counts = countCandidateStatuses(rows);
+  const filtered = st.status === 'all'
+    ? rows
+    : rows.filter((row) => row.dataset.mdStatus === st.status);
+  const pageSize = st.pageSize || 20;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize) || 1);
+  if (st.page > totalPages) st.page = totalPages;
+  if (st.page < 1) st.page = 1;
+  const startIdx = (st.page - 1) * pageSize;
+  const endIdx = startIdx + pageSize;
+  const visibleSet = new Set(filtered.slice(startIdx, endIdx));
+  rows.forEach((row) => {
+    row.hidden = !visibleSet.has(row);
+  });
+  syncCandidateSectionVisibility(container);
+  const start = filtered.length ? startIdx + 1 : 0;
+  const end = filtered.length ? Math.min(endIdx, filtered.length) : 0;
+  renderCandidateToolbar(container, {
+    counts,
+    filteredCount: filtered.length,
+    page: st.page,
+    totalPages,
+    start,
+    end,
+    status: st.status
+  });
+}
+
 let candidateWriteLock = false;
 async function persistCandidateStatus(note, content, index, status) {
   const nextContent = applyCandidateStatus(content, index, status);
@@ -1803,6 +3333,12 @@ async function persistCandidateStatus(note, content, index, status) {
     renderNoteReader(next, nextContent);
     renderNoteList();
     if (reader) reader.scrollTop = scrollTop;
+    const body = $('#noteMarkdownBody');
+    const focusRow = body?.querySelector(`.md-task-row[data-md-task="${index}"]`);
+    const focusBtn = (focusRow && !focusRow.hidden)
+      ? focusRow.querySelector('.md-task-chip.active')
+      : document.querySelector('#candidateToolbar .candidate-filter-btn.active');
+    focusBtn?.focus?.();
     const spec = CANDIDATE_STATUSES.find((s) => s.id === status);
     showToast(t('已标记为{s}', { s: t(spec ? spec.label : '待处理') }));
   } finally {
@@ -1818,29 +3354,41 @@ function bindCandidateTasks(container, note, content) {
     const raw = hits[idx] != null ? lines[hits[idx]] : '';
     const markMatch = raw.match(/^[-*] \[([ xX\\\/\-])\] /);
     const status = markToCandidateStatus(markMatch ? markMatch[1] : ' ');
+    row.dataset.mdStatus = status;
     row.classList.remove('is-done', 'md-task-pending', 'md-task-done', 'md-task-cancelled', 'md-task-waiting', 'md-task-selected', 'md-task-later', 'md-task-ignored');
     row.classList.add(`md-task-${status}`);
 
     const titleEl = row.querySelector('.task-title-text');
-    if (titleEl) titleEl.textContent = titleEl.textContent.replace(CANDIDATE_LEGACY_TAG_RE, '').trim();
+    cleanCandidateLegacyTags(titleEl);
 
     const markEl = row.querySelector('.md-task-mark');
-    if (markEl) markEl.textContent = candidateMarkGlyph(status);
+    if (markEl) {
+      markEl.textContent = candidateMarkGlyph(status);
+      markEl.removeAttribute('aria-hidden');
+      markEl.setAttribute('role', 'button');
+      markEl.tabIndex = 0;
+      markEl.setAttribute('aria-label', t('标记为{s}', {
+        s: t(status === 'pending' ? '完成' : '待处理')
+      }));
+    }
 
     const wrap = row.querySelector('.task-content-wrap');
     if (wrap && !row.querySelector('.md-task-chips')) {
       const chips = document.createElement('span');
       chips.className = 'md-task-chips';
-      chips.innerHTML = CANDIDATE_STATUSES.map((s) =>
-        `<button type="button" class="md-task-chip ${s.id === status ? 'active' : ''}" data-status="${s.id}" title="${escapeHTML('[' + s.mark + ']')}">${escapeHTML(t(s.label))}</button>`
-      ).join('');
+      chips.innerHTML = CANDIDATE_STATUSES.map((s) => {
+        const active = s.id === status;
+        const label = t(s.label);
+        return `<button type="button" class="md-task-chip ${active ? 'active' : ''}" data-status="${s.id}" title="${escapeHTML('[' + s.mark + '] ' + label)}" aria-label="${escapeHTML(t('标记为{s}', { s: label }))}" aria-pressed="${active ? 'true' : 'false'}"><span class="md-task-chip-label">${escapeHTML(label)}</span></button>`;
+      }).join('');
       wrap.appendChild(chips);
     }
+    appendCandidateSourceLinks(wrap, raw);
 
     // 点左侧标记：待处理 ↔ 完成；其它状态点一下回到待处理
     if (markEl) {
       markEl.style.cursor = 'pointer';
-      markEl.onclick = async (e) => {
+      const toggleMark = async (e) => {
         e.preventDefault();
         e.stopPropagation();
         const next = status === 'pending' ? 'done' : 'pending';
@@ -1849,6 +3397,10 @@ function bindCandidateTasks(container, note, content) {
         } catch (err) {
           showToast(err.message);
         }
+      };
+      markEl.onclick = toggleMark;
+      markEl.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') toggleMark(e);
       };
     }
     row.querySelectorAll('.md-task-chip').forEach((btn) => {
@@ -1865,6 +3417,7 @@ function bindCandidateTasks(container, note, content) {
       };
     });
   });
+  applyCandidateView(container);
 }
 
 function renderNoteReader(note, content) {
@@ -1872,6 +3425,7 @@ function renderNoteReader(note, content) {
   if (!readerEl) return;
   const isDraft = note.draft;
   const isWiki = !!note.wiki; // LLM Wiki 来源：只读展示，不提供写回入口
+  const isCandidate = !isWiki && isTopicCandidateNote(note);
 
   readerEl.innerHTML = `
     <div class="reader-head">
@@ -1887,6 +3441,7 @@ function renderNoteReader(note, content) {
         </div>
       </div>
     </div>
+    ${isCandidate ? '<div class="candidate-toolbar" id="candidateToolbar"></div>' : ''}
     <div class="markdown" id="noteMarkdownBody">${markdown(content)}</div>
   `;
 
@@ -2050,7 +3605,7 @@ function renderFeedsView() {
             ${a.summary ? `<div class="feed-article-summary">${escapeHTML(a.summary)}</div>` : ''}
           </div>
           <div class="feed-article-actions">
-            <button class="btn btn-secondary feed-save-btn" ${saved ? `disabled title="${t('已在稍后读')}"` : `title="${t('存入稍后读')}"`}>${saved ? `✓ ${t('已存')}` : t('📥 稍后读')}</button>
+            <button class="btn btn-secondary feed-save-btn" ${saved ? `disabled title="${t('已在稍后读')}"` : `title="${t('存入稍后读')}"`}>${saved ? '✓' : '📥'}</button>
             <button class="btn btn-secondary feed-skip-btn" title="${t('标记已读')}">✓</button>
           </div>
         </article>
@@ -2121,12 +3676,341 @@ async function markArticleRead(key, id) {
   try { await postApi('/api/feed/read', { key, id }); await refreshFeeds(false); } catch (e) { /* 忽略 */ }
 }
 
+// ==========================================================================
+// VIEW 7: 🔖 X 书签回顾
+// ==========================================================================
+const BM_FILTERS = [
+  { key: 'new', label: '待回顾' },
+  { key: 'reviewed', label: '已回顾' },
+  { key: 'snoozed', label: '稍后再看' },
+  { key: 'starred', label: '精选' },
+  { key: 'unbookmarked', label: '已取消书签' },
+  { key: 'archived', label: '已归档' },
+  { key: 'all', label: '全部帖子' },
+];
+
+async function loadBookmarks() {
+  try {
+    const data = await api('/api/bookmarks');
+    state.bm.posts = data.posts || [];
+    state.bm.categories = data.categories || [];
+    state.bm.tags = data.tags || [];
+    state.bm.counts = data.counts || {};
+    state.bm.job = data.job || null;
+    state.bm.loaded = true;
+    updateBmBadge();
+    if (state.bm.job && (state.bm.job.phase === 'scraping' || state.bm.job.phase === 'analyzing')) {
+      pollBmJob(++state.bm.pollToken);
+    }
+  } catch (e) { /* 服务异常时保持旧数据 */ }
+}
+
+function updateBmBadge() {
+  const b = $('#bmBadge');
+  if (!b) return;
+  const n = state.bm.counts.new || 0;
+  b.textContent = n;
+  b.hidden = n === 0;
+}
+
+function bmFilteredPosts() {
+  const f = state.bm.filter;
+  let list = state.bm.posts;
+  if (f.status === 'starred') list = list.filter((p) => p.starred);
+  else if (f.status !== 'all') list = list.filter((p) => p.status === f.status);
+  if (f.category) list = list.filter((p) => p.category === f.category);
+  if (f.tag) list = list.filter((p) => (p.tags || []).includes(f.tag));
+  if (f.q) {
+    const q = f.q.toLowerCase();
+    list = list.filter((p) => `${p.summary || ''}${p.text || ''}${p.note || ''}${p.author || ''}${p.handle || ''}`.toLowerCase().includes(q));
+  }
+  return list.slice().sort((a, b) => (b.posted_at || '').localeCompare(a.posted_at || ''));
+}
+
+function bmCardHtml(p, catNames) {
+  const statusTitle = { new: t('待回顾'), reviewed: t('已回顾'), snoozed: t('稍后再看'), unbookmarked: t('已取消书签'), archived: t('已归档') }[p.status] || '';
+  const summaryLine = p.analysis_state === 'done' && p.summary
+    ? escapeHTML(p.summary)
+    : p.analysis_state === 'pending' ? t('分析中…')
+    : p.analysis_state === 'failed' ? t('分析失败')
+    : escapeHTML((p.text || '').slice(0, 80));
+  return `
+    <article class="feed-article-card is-unread bm-card" data-id="${escapeHTML(p.id)}">
+      <div class="feed-article-main">
+        <div class="feed-article-title bm-summary">${summaryLine}</div>
+        <div class="feed-article-meta bm-meta">
+          <span class="feed-article-source">${escapeHTML(p.author || p.handle || 'X')} · ${p.posted_at ? time(new Date(p.posted_at).getTime()) : ''}</span>
+          ${p.category ? `<span class="task-tag bm-cat-tag">${escapeHTML(p.category)}</span>` : ''}
+          ${(p.tags || []).slice(0, 5).map((tg) => `<button class="task-tag bm-tag" data-tag="${escapeHTML(tg)}">#${escapeHTML(tg)}</button>`).join('')}
+          ${p.starred ? `<span class="feed-saved-tag">★</span>` : ''}
+          ${statusTitle ? `<span class="bm-status-dot" title="${escapeHTML(statusTitle)}">●</span>` : ''}
+        </div>
+        ${p.note ? `<div class="bm-note">✎ ${escapeHTML(p.note)}</div>` : ''}
+        <details class="bm-orig">
+          <summary>${t('原文')}</summary>
+          <div class="bm-orig-text">${escapeHTML(p.text || '')}</div>
+        </details>
+      </div>
+      <div class="feed-article-actions bm-actions">
+        <select class="bm-cat-select" data-id="${escapeHTML(p.id)}" title="${t('类别')}">
+          ${catNames.map((c) => `<option value="${escapeHTML(c)}" ${p.category === c ? 'selected' : ''}>${escapeHTML(c)}</option>`).join('')}
+          ${!p.category ? '<option value="" selected>—</option>' : ''}
+          <option value="__new__">${t('新建类别（输入名称）')}</option>
+        </select>
+        ${p.status !== 'reviewed' ? `<button class="btn btn-secondary bm-act" data-act="reviewed" title="${t('已回顾')}">✓</button>` : `<button class="btn btn-secondary bm-act" data-act="new" title="${t('↺ 回到待回顾')}">↺</button>`}
+        ${p.status !== 'unbookmarked' ? `<button class="btn btn-secondary bm-act bm-danger" data-act="unbookmark" title="${t('✗ 取消书签')}">✗</button>` : ''}
+        ${p.status === 'new' ? `<button class="btn btn-secondary bm-act" data-act="snooze" title="${t('◔ 稍后')}">◔</button>` : ''}
+        <button class="btn btn-secondary bm-act" data-act="star" data-value="${p.starred ? 0 : 1}" title="${t('★ 精选')}">${p.starred ? '★' : '☆'}</button>
+        <button class="btn btn-secondary bm-act" data-act="note" title="${t('✎ 笔记')}">✎</button>
+        <button class="btn btn-secondary bm-act" data-act="reanalyze" title="${t('↻ 重新分析')}">↻</button>
+        <button class="btn btn-secondary bm-act ${p.kindled_at ? 'is-done' : ''}" data-act="kindle" title="${p.kindled_at ? t('已发送到 Kindle 邮箱') : t('发送到 Kindle')}">📧</button>
+        <button class="btn btn-secondary bm-act ${p.vault_path ? 'is-done' : ''}" data-act="vault" title="${p.vault_path ? escapeHTML(p.vault_path) : t('保存到知识库')}">📚</button>
+        ${p.status !== 'archived' ? `<button class="btn btn-secondary bm-act" data-act="archive" title="${t('⬇ 归档')}">⬇</button>` : ''}
+        <a class="btn btn-secondary bm-open" href="${escapeHTML(p.url || `https://x.com/i/status/${p.id}`)}" target="_blank" rel="noopener" title="X">↗</a>
+      </div>
+    </article>`;
+}
+
+function renderBookmarksView() {
+  const sideEl = $('#bmSide');
+  const listEl = $('#bmList');
+  if (!sideEl || !listEl) return;
+  $('#crumbSection').textContent = t('X 书签');
+  $('#crumbTarget').textContent = t('书签回顾');
+  const f = state.bm.filter;
+  const counts = state.bm.counts;
+  const filterCount = (key) => key === 'starred'
+    ? state.bm.posts.filter((p) => p.starred).length
+    : counts[key] || 0;
+
+  sideEl.innerHTML = `
+    ${BM_FILTERS.map((x) => `
+      <button class="feed-source-item ${f.status === x.key ? 'active' : ''}" data-bmfilter="${x.key}">
+        <span class="feed-source-name">${t(x.label)}</span>
+        <em class="feed-source-count">${x.key === 'all' ? (counts.total || 0) : filterCount(x.key)}</em>
+      </button>`).join('')}
+    <div class="section-label bm-side-label">${t('类别')}</div>
+    <button class="feed-source-item ${!f.category ? 'active' : ''}" data-bmcat="">
+      <span class="feed-source-name">${t('全部帖子')}</span>
+    </button>
+    ${state.bm.categories.map((c) => `
+      <button class="feed-source-item ${f.category === c.category ? 'active' : ''}" data-bmcat="${escapeHTML(c.category)}">
+        <span class="feed-source-name">${escapeHTML(c.category)}</span>
+        <em class="feed-source-count">${c.count}</em>
+      </button>`).join('')}
+    ${state.bm.tags.length ? `<div class="section-label bm-side-label">${t('常用标签')}</div>
+    <div class="bm-tag-cloud">
+      ${state.bm.tags.slice(0, 24).map((tg) => `
+        <button class="task-tag bm-tag ${f.tag === tg.tag ? 'is-active' : ''}" data-tag="${escapeHTML(tg.tag)}">#${escapeHTML(tg.tag)}</button>`).join('')}
+    </div>` : ''}
+  `;
+
+  const list = bmFilteredPosts();
+  const catNames = [...new Set([...state.bm.categories.map((c) => c.category), ...state.bm.posts.map((p) => p.category)].filter(Boolean))];
+  listEl.innerHTML = state.bm.posts.length
+    ? `<div class="feed-article-scroll">${list.map((p) => bmCardHtml(p, catNames)).join('')}</div>
+       <div class="feed-article-foot">${t('共 {n} 条书签', { n: list.length })}</div>`
+    : `<div class="empty-reader" style="margin:60px 0"><div class="empty-icon">🔖</div><p>${t('暂无书签，点「同步书签」拉取')}</p></div>`;
+  if (state.bm.posts.length && !list.length) {
+    listEl.innerHTML = `<div class="empty-reader" style="margin:60px 0"><div class="empty-icon">🔖</div><p>${t('没有符合条件的书签')}</p></div>`;
+  }
+}
+
+function bmJobProgressText(job) {
+  if (!job) return '';
+  if (job.phase === 'scraping') return t('正在抓取 X 书签…');
+  if (job.phase === 'analyzing') return t('正在分析 {n}/{total}', { n: job.analyzed, total: job.total });
+  return '';
+}
+
+function setBmSyncUi(active, text) {
+  const btn = $('#btnBmSync');
+  const span = $('#bmSyncProgress');
+  if (btn) btn.disabled = active;
+  if (span) {
+    span.hidden = !text;
+    span.textContent = text || '';
+  }
+}
+
+async function startBmSync() {
+  try {
+    const r = await postApi('/api/bookmarks/sync', {});
+    if (r.job && r.job.phase === 'error') {
+      showToast(bmErrorText(r.job.error));
+      return;
+    }
+    pollBmJob(++state.bm.pollToken);
+  } catch (e) {
+    showToast(t('操作失败'));
+  }
+}
+
+function bmErrorText(err) {
+  if (err === 'NEED_LOGIN') return t('请在 Ego Lite 浏览器中登录 x.com 后重试');
+  if (err === 'OLLAMA_UNREACHABLE') return t('本地模型服务（Ollama）不可用，剩余帖子仍待分析');
+  return t('同步失败：{msg}', { msg: err || '' });
+}
+
+async function pollBmJob(token) {
+  if (token !== state.bm.pollToken) return;
+  let job = null;
+  try {
+    const data = await api('/api/bookmarks/sync');
+    job = data.job;
+  } catch (e) { /* 网络抖动，下一轮重试 */ }
+  if (token !== state.bm.pollToken) return;
+  if (job && (job.phase === 'scraping' || job.phase === 'analyzing')) {
+    setBmSyncUi(true, bmJobProgressText(job));
+    setTimeout(() => pollBmJob(token), 2500);
+    return;
+  }
+  setBmSyncUi(false, '');
+  if (job && job.phase === 'error') {
+    showToast(bmErrorText(job.error));
+  } else if (job && job.phase === 'done') {
+    showToast(job.newPosts > 0 ? t('同步完成，新增 {n} 条', { n: job.newPosts }) : t('没有新书签'));
+  }
+  await loadBookmarks();
+  if (state.mainView === 'bookmarks') renderBookmarksView();
+}
+
+async function bmAction(id, type, value, btn) {
+  if (type === 'unbookmark' && !confirm(t('将同时在 x.com 上移除这条书签，此操作在 X 端不可逆。确定继续吗？'))) return;
+  if (btn) btn.disabled = true;
+  try {
+    const r = await postApi('/api/bookmarks/action', { id, type, value });
+    if (r.error) {
+      const msg = r.error === 'NEED_LOGIN' ? t('请在 Ego Lite 浏览器中登录 x.com 后重试')
+        : r.error === 'OLLAMA_UNREACHABLE' ? t('本地模型服务（Ollama）不可用，剩余帖子仍待分析')
+        : r.error;
+      showToast(msg || t('操作失败'));
+      return;
+    }
+    const idx = state.bm.posts.findIndex((p) => p.id === id);
+    if (idx >= 0 && r.post) state.bm.posts[idx] = r.post;
+    if (type === 'unbookmark') showToast(t('已在 X 上取消书签'));
+    if (type === 'note') showToast(t('笔记已保存'));
+    if (type === 'kindle') showToast(t('已发送到 Kindle 邮箱'));
+    if (type === 'vault') showToast(t('已保存到知识库'));
+    if (type === 'reanalyze') pollBmAnalysis(++state.bm.pollToken);
+    updateBmBadgeFromPosts();
+    renderBookmarksView();
+  } catch (e) {
+    showToast(t('操作失败'));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function updateBmBadgeFromPosts() {
+  const c = { new: 0, reviewed: 0, snoozed: 0, unbookmarked: 0, archived: 0, total: state.bm.posts.length };
+  for (const p of state.bm.posts) if (c[p.status] !== undefined) c[p.status]++;
+  state.bm.counts = c;
+  updateBmBadge();
+}
+
+// 重新分析后台跑，轻量轮询直到该帖完成
+async function pollBmAnalysis(token) {
+  if (token !== state.bm.pollToken) return;
+  await loadBookmarks();
+  if (token !== state.bm.pollToken) return;
+  if (state.mainView === 'bookmarks') renderBookmarksView();
+  if (state.bm.posts.some((p) => p.analysis_state === 'pending')) {
+    setTimeout(() => pollBmAnalysis(token), 3000);
+  }
+}
+
+function bindBookmarksPane() {
+  const sideEl = $('#bmSide');
+  const listEl = $('#bmList');
+  if (sideEl) {
+    sideEl.onclick = (e) => {
+      const catBtn = e.target.closest('[data-bmcat]');
+      if (catBtn) {
+        state.bm.filter.category = catBtn.dataset.bmcat || null;
+        renderBookmarksView();
+        return;
+      }
+      const fBtn = e.target.closest('[data-bmfilter]');
+      if (fBtn) {
+        state.bm.filter.status = fBtn.dataset.bmfilter;
+        renderBookmarksView();
+        return;
+      }
+      const tagBtn = e.target.closest('.bm-tag');
+      if (tagBtn) {
+        const tg = tagBtn.dataset.tag;
+        state.bm.filter.tag = state.bm.filter.tag === tg ? null : tg;
+        renderBookmarksView();
+      }
+    };
+  }
+  if (listEl) {
+    listEl.onclick = async (e) => {
+      if (e.target.closest('.bm-open')) return;
+      const tagBtn = e.target.closest('.bm-tag');
+      if (tagBtn) {
+        const tg = tagBtn.dataset.tag;
+        state.bm.filter.tag = state.bm.filter.tag === tg ? null : tg;
+        renderBookmarksView();
+        return;
+      }
+      const actBtn = e.target.closest('.bm-act');
+      if (!actBtn) return;
+      const card = actBtn.closest('.bm-card');
+      const id = card?.dataset.id;
+      if (!id) return;
+      const type = actBtn.dataset.act;
+      if (type === 'note') {
+        const post = state.bm.posts.find((p) => p.id === id);
+        const value = prompt(t('输入笔记（留空删除）'), post?.note || '');
+        if (value === null) return;
+        await bmAction(id, 'note', value);
+        return;
+      }
+      if (type === 'star') {
+        await bmAction(id, 'star', Number(actBtn.dataset.value));
+        return;
+      }
+      if (type === 'kindle' || type === 'vault') {
+        await bmAction(id, type, undefined, actBtn);
+        return;
+      }
+      await bmAction(id, type);
+    };
+    listEl.onchange = async (e) => {
+      const sel = e.target.closest('.bm-cat-select');
+      if (!sel) return;
+      const id = sel.dataset.id;
+      let value = sel.value;
+      if (value === '__new__') {
+        value = prompt(t('输入新类别名称'), '');
+        if (value === null) { renderBookmarksView(); return; }
+        value = value.replace(/\s+/g, '').slice(0, 20);
+        if (!value) { renderBookmarksView(); return; }
+      }
+      await bmAction(id, 'category', value);
+    };
+  }
+  const syncBtn = $('#btnBmSync');
+  if (syncBtn) syncBtn.onclick = () => startBmSync();
+  const searchInput = $('#bmSearchInput');
+  if (searchInput) {
+    searchInput.oninput = () => {
+      state.bm.filter.q = searchInput.value.trim();
+      renderBookmarksView();
+    };
+  }
+}
+
 const settingsFields = () => [
   { key: 'OBSIDIAN_VAULT_ROOT', label: t('Vault 根目录'), placeholder: '/absolute/path/to/vault', hint: t('本机 Markdown vault（如 Obsidian 库）的绝对路径，启动后会在其中扫描笔记。修改后需重启服务。可直接填写，也可点"选择…"弹窗浏览目录。'), picker: true },
   { key: 'VAULT_INBOX_PATH', label: t('待办文件'), placeholder: 'Inbox.md', hint: t('Vault 内相对路径。事项清单读写此文件，第一次新增待办时会自动创建。可直接填写，也可点"选择…"弹窗选目录，文件名自动保留。'), picker: true, pickerFile: 'Inbox.md' },
   { key: 'VAULT_DAILY_PATH_PATTERN', label: t('每日笔记路径'), placeholder: 'Daily/{YYYY}-{MM}-{DD}.md', hint: t('必须包含 {YYYY}、{MM}、{DD}。决定每日日记在 vault 中的位置。可直接填写，也可点"选择…"弹窗选目录，文件名模板自动保留。'), picker: true, pickerFile: '{YYYY}-{MM}-{DD}.md' },
   { key: 'VAULT_DAILY_TEMPLATE_FILE', label: t('日记模板文件（可选）'), placeholder: '00_META/templates/daily_note_template.md', hint: t('填写 vault 内的模板文件后，新建每日笔记优先使用它（支持 Obsidian 的 {{date:YYYY-MM-DD}} 格式占位符）；文件缺失时回退到「每日笔记模板」编辑器的内容。可直接填写，也可点"选择…"弹窗选目录，文件名自动保留。'), picker: true, pickerFile: 'daily_note_template.md' },
   { key: 'VAULT_RSS_READ_LATER_PATH', label: t('RSS 稍后读文件'), placeholder: 'read-later.md', hint: t('在「资讯聚合」中保存条目时写入的 Markdown 文件。') },
+  { key: 'KOREADER_STATS_DB', label: t('KOReader 统计数据库（可选）'), placeholder: t('留空 = 自动探测坚果云 ebook/statistics.sqlite3'), hint: t('每日日记页的「每日阅读」区块从这里读取 KOReader 阅读时长与页数。留空时自动探测 ~/Nutstore Files/ebook/statistics.sqlite3 与「我的坚果云」下的同名文件；填 off 关闭该区块。支持 ~ 开头的路径。') },
   { key: 'VAULT_CHAT_SAVE_PATH_PATTERN', label: t('问答保存路径'), placeholder: 'answers/{YYYY}-{MM}-{DD}-answer-{slug}.md', hint: t('点击「保存为笔记」时问答内容的存放位置。必须包含 {slug}，可使用 {YYYY}、{MM}、{DD}、{date}。') },
   { key: 'LMSTUDIO_BASE_URL', label: t('本地模型服务地址（LM Studio）'), placeholder: 'http://127.0.0.1:1234/v1', hint: t('知识问答与语义索引通过此 OpenAI 兼容接口调用本机大模型。装有 LM Studio 时保持默认即可；只用 Ollama 或 DeepSeek 时可忽略本项。') },
   { key: 'DEFAULT_LLM_MODEL', label: t('默认模型'), placeholder: t('留空 = 自动选择（LM Studio 优先）'), hint: t('知识问答默认使用此模型，问答页仍可临时切换。可从下拉建议中选择本机或自定义服务的模型；所选服务离线时自动回退到其它可用模型。'), datalist: 'defaultModelOptions' },
@@ -2141,7 +4025,7 @@ const settingsFields = () => [
 
 // 设置页标签：9 个配置项 + 语义索引按用途拆成 5 个标签，避免单页堆满
 const settingsTabs = () => [
-  { id: 'vault', title: t('知识库'), icon: '📚', desc: t('VaultDesk 读取和写入笔记的位置。'), fields: ['OBSIDIAN_VAULT_ROOT', 'VAULT_INBOX_PATH', 'VAULT_DAILY_PATH_PATTERN', 'VAULT_DAILY_TEMPLATE_FILE'] },
+  { id: 'vault', title: t('知识库'), icon: '📚', desc: t('VaultDesk 读取和写入笔记的位置。'), fields: ['OBSIDIAN_VAULT_ROOT', 'VAULT_INBOX_PATH', 'VAULT_DAILY_PATH_PATTERN', 'VAULT_DAILY_TEMPLATE_FILE', 'KOREADER_STATS_DB'] },
   { id: 'save', title: t('保存位置'), icon: '💾', desc: t('问答内容保存到 vault 时使用的路径，为 vault 内相对路径。'), fields: ['VAULT_CHAT_SAVE_PATH_PATTERN'] },
   { id: 'feeds', title: t('资讯聚合'), icon: '📡', desc: t('「资讯聚合」模块订阅的 RSS 源与稍后读保存位置。'), fields: ['VAULT_RSS_READ_LATER_PATH'] },
   { id: 'ai', title: t('AI 大模型'), icon: '🤖', desc: t('知识问答的对话模型来源。本机没有安装任何模型服务时，除知识问答外的功能不受影响。'), fields: ['DEFAULT_LLM_MODEL', 'LMSTUDIO_BASE_URL'] },
@@ -3251,11 +5135,19 @@ function switchMainView(targetView) {
   // Toggle Panes
   $('#paneDaily').classList.toggle('active', targetView === 'daily');
   $('#paneTasks').classList.toggle('active', targetView === 'tasks');
+  const paneCalendar = $('#paneCalendar');
+  if (paneCalendar) paneCalendar.classList.toggle('active', targetView === 'calendar');
+  const paneProjects = $('#paneProjects');
+  if (paneProjects) paneProjects.classList.toggle('active', targetView === 'projects');
+  const paneCourses = $('#paneCourses');
+  if (paneCourses) paneCourses.classList.toggle('active', targetView === 'courses');
   $('#paneNotes').classList.toggle('active', targetView === 'notes');
   const paneChat = $('#paneChat');
   if (paneChat) paneChat.classList.toggle('active', targetView === 'chat');
   const paneFeeds = $('#paneFeeds');
   if (paneFeeds) paneFeeds.classList.toggle('active', targetView === 'feeds');
+  const paneBookmarks = $('#paneBookmarks');
+  if (paneBookmarks) paneBookmarks.classList.toggle('active', targetView === 'bookmarks');
   const paneSettings = $('#paneSettings');
   if (paneSettings) paneSettings.classList.toggle('active', targetView === 'settings');
 
@@ -3267,6 +5159,25 @@ function switchMainView(targetView) {
   } else if (targetView === 'tasks') {
     $('#navTasks').classList.add('active');
     renderTasksView();
+    if (!state.cal.loaded) loadCalendar().then(() => { if (state.mainView === 'tasks') renderTasksView(); });
+  } else if (targetView === 'calendar') {
+    $('#navCalendar')?.classList.add('active');
+    if (!state.cal.month) state.cal.month = calMonthOf(today());
+    renderCalendarView();
+    // 打开日历即直连数据源（wait=1）：先显示缓存，拿到数据库结果后重绘
+    loadCalendar({ force: true, wait: true })
+      .then(() => loadWeekAgenda())
+      .then(() => { if (state.mainView === 'calendar') renderCalendarView(); });
+  } else if (targetView === 'projects') {
+    $('#navProjects')?.classList.add('active');
+    $('#crumbSection').textContent = t('项目状态');
+    $('#crumbTarget').textContent = t('LifeOS 项目大纲');
+    renderProjectsView();
+  } else if (targetView === 'courses') {
+    $('#navCourses')?.classList.add('active');
+    $('#crumbSection').textContent = t('学习进度');
+    $('#crumbTarget').textContent = t('课程条目 · 勾选即写回');
+    renderCoursesView();
   } else if (targetView === 'notes') {
     if (state.view === 'drafts' && $('#navDrafts')) $('#navDrafts').classList.add('active');
     else $('#navAll').classList.add('active');
@@ -3283,6 +5194,10 @@ function switchMainView(targetView) {
     $('#navFeeds')?.classList.add('active');
     renderFeedsView();
     if (!state.feeds.articles.length) refreshFeeds(false);
+  } else if (targetView === 'bookmarks') {
+    $('#navBookmarks')?.classList.add('active');
+    renderBookmarksView();
+    if (!state.bm.loaded) loadBookmarks().then(() => { if (state.mainView === 'bookmarks') renderBookmarksView(); });
   } else if (targetView === 'settings') {
     $('#navSettings')?.classList.add('active');
     renderSettingsView();
@@ -3494,6 +5409,9 @@ function renderChatView() {
     } else {
       // Assistant Message
       let sourcesWidget = '';
+      const retrievalNotice = msg.retrievalWarnings && msg.retrievalWarnings.length
+        ? `<div class="chat-retrieval-warning">⚠️ ${t('语义检索本次未使用，回答仍基于结构化数据和关键词素材。')}<br><small>${escapeHTML(msg.retrievalWarnings.join('；'))}</small></div>`
+        : '';
       if (msg.sources && msg.sources.length) {
         // 耗时标注：让「慢在哪」可见——检索含嵌入+向量扫描，生成是对话模型耗时（通常远大于检索）
         let timingLabel = '';
@@ -3531,6 +5449,7 @@ function renderChatView() {
           <div class="chat-avatar">AI</div>
           <div class="chat-bubble">
             <div class="chat-answer-body markdown"${msg.streaming ? ' id="chatStreamBody"' : ''}>${markdown(msg.content)}</div>
+            ${retrievalNotice}
             ${sourcesWidget}
             ${msg.streaming ? `<div class="chat-msg-actions"><button class="chat-action-btn" id="btnStopChat">${t('■ 停止生成')}</button></div>` : `
             <div class="chat-msg-actions">
@@ -3732,13 +5651,14 @@ async function sendChatMessage(question) {
           ? `${t('⚠️ **问答失败**')}: ${data.error || t('无法从模型获取回答')}`
           : (String(data.answer || '').trim() || t('⚠️ 模型未返回有效回答（素材已检索到，见下方来源）。请检查所选模型服务是否正常，或换一个模型重试。')),
         sources: data.sources || [],
+        retrievalWarnings: data.retrievalWarnings || [],
         timings: data.timings,
         timestamp: Date.now()
       });
     } else {
       for await (const evt of chatSSEEvents(res)) {
         if (evt.event === 'meta') {
-          pending = { role: 'assistant', content: '', sources: evt.data.sources || [], streaming: true, timestamp: Date.now() };
+          pending = { role: 'assistant', content: '', sources: evt.data.sources || [], retrievalWarnings: evt.data.retrievalWarnings || [], streaming: true, timestamp: Date.now() };
           state.chatHistory.push(pending);
           state.chatLoading = false;
           renderChatView();
@@ -3889,10 +5809,18 @@ async function loadBase() {
         switchMainView('daily');
       } else if (navTarget === 'tasks') {
         switchMainView('tasks');
+      } else if (navTarget === 'calendar') {
+        switchMainView('calendar');
+      } else if (navTarget === 'projects') {
+        switchMainView('projects');
+      } else if (navTarget === 'courses') {
+        switchMainView('courses');
       } else if (navTarget === 'chat') {
         switchMainView('chat');
       } else if (navTarget === 'feeds') {
         switchMainView('feeds');
+      } else if (navTarget === 'bookmarks') {
+        switchMainView('bookmarks');
       } else if (navTarget === 'settings') {
         switchMainView('settings');
       } else {
@@ -4003,6 +5931,10 @@ async function loadBase() {
 
   // 预热资讯未读徽标
   refreshFeeds(false);
+
+  // X 书签模块：事件绑定 + 预热待回顾徽标
+  bindBookmarksPane();
+  loadBookmarks();
 
   // Initial View
   switchMainView('daily');
@@ -4128,3 +6060,6 @@ if (langSel) {
 }
 applyStaticI18n();
 loadBase();
+// 侧栏角标预热（失败静默，不影响首屏）
+loadProjectsList().then(updateProjectBadge).catch(() => {});
+loadCourses().catch(() => {});
